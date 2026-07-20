@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Broward Clerk ECA Case Scraper</title>
+  <style>
+    :root { --blue:#1a73e8; }
+    * { box-sizing: border-box; }
+    body { font: 14px -apple-system, system-ui, sans-serif; color:#1e293b;
+           max-width: 920px; margin: 24px auto; padding: 0 18px; }
+    h1 { font-size: 19px; margin: 0 0 4px; }
+    .sub { color:#64748b; margin: 0 0 18px; }
+    fieldset { border:1px solid #e2e8f0; border-radius:10px; margin:0 0 16px; padding:14px 16px; }
+    legend { font-size:12px; font-weight:700; color:#334155; padding:0 6px; text-transform:uppercase; letter-spacing:.04em; }
+    .grid { display:grid; grid-template-columns:1fr 1fr 1fr; gap:12px; }
+    label { display:block; font-size:12px; font-weight:600; color:#475569; margin:0 0 4px; }
+    input, select { width:100%; padding:8px; font-size:13px; border:1px solid #cbd5e1; border-radius:6px; }
+    .row2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    .hint { color:#94a3b8; font-size:11px; margin:3px 0 0; }
+    button { padding:10px 18px; font-size:14px; font-weight:600; color:#fff; background:var(--blue);
+             border:0; border-radius:7px; cursor:pointer; }
+    button:disabled { opacity:.55; cursor:default; }
+    button.secondary { background:#475569; }
+    .bar { display:flex; gap:10px; align-items:center; margin: 4px 0 14px; flex-wrap:wrap; }
+    #status { padding:9px 12px; border-radius:7px; font-size:13px; display:none; }
+    .info{background:#eef3fc;color:#1a3a6b} .ok{background:#e6f4ea;color:#1e4620}
+    .warn{background:#fef7e0;color:#6b5300} .error{background:#fce8e6;color:#6b1a14}
+    table { border-collapse:collapse; width:100%; font-size:12.5px; margin-top:6px; }
+    th,td { border:1px solid #e2e8f0; padding:6px 8px; text-align:left; vertical-align:top; }
+    th { background:#f8fafc; font-size:11px; text-transform:uppercase; letter-spacing:.03em; color:#475569; }
+    td a { color:var(--blue); word-break:break-all; }
+    .muted { color:#94a3b8; }
+    #keySaved { color:#1e7e34; font-size:11px; min-height:14px; margin-top:4px; }
+    textarea { width:100%; height:120px; font:12px ui-monospace, monospace; border:1px solid #cbd5e1;
+               border-radius:6px; padding:8px; white-space:pre; overflow:auto; }
+    .results-head { display:flex; justify-content:space-between; align-items:center; }
+    .count { color:#64748b; font-size:12px; }
+  </style>
+</head>
+<body>
+  <h1>Broward Clerk ECA Case Scraper</h1>
+  <p class="sub">Two ways to run: <strong>Batch</strong> — list business names below and it searches each one for you (you only
+     solve the captcha when the site asks). Or <strong>Manual</strong> — leave the list empty, run the search yourself on the
+     Broward site, and it scrapes the results tab you opened. No Google sign-in needed.</p>
+
+  <fieldset>
+    <legend>Search</legend>
+    <label for="searchType">Search by</label>
+    <select id="searchType" style="margin-bottom:12px">
+      <option value="business">Business Name</option>
+      <option value="caseNumber">Case Number</option>
+      <option value="citation">Citation Number</option>
+    </select>
+    <label for="businesses"><span id="listLabel">Business names</span> — one per line</label>
+    <textarea id="businesses" style="height:84px" placeholder="Lakeview Loan Servicing&#10;Freedom Mortgage&#10;…"></textarea>
+    <div class="row2" style="margin-top:12px" id="dateRow">
+      <div>
+        <label for="from">Date From</label>
+        <input id="from" type="date" />
+      </div>
+      <div>
+        <label for="to">Date To</label>
+        <input id="to" type="date" />
+      </div>
+    </div>
+    <p class="hint" style="margin-top:8px">
+      <strong>Batch mode</strong> (list has names): it opens Broward, fills each name + the date range, and submits.
+      When Broward shows the <strong>"I'm not a robot"</strong> captcha, solve it in that tab — the run continues
+      automatically. If the session stays verified you may only solve it once for the whole list.<br />
+      <strong>Manual mode</strong> (list empty): run your own Business Name search on the
+      <a href="https://www.browardclerk.org//Web2/CaseSearchECA/Index/?AccessLevel=ANONYMOUS" target="_blank" rel="noopener">Broward site</a>,
+      get to the results list, then click Run search and it scrapes that tab.
+    </p>
+  </fieldset>
+
+  <fieldset>
+    <legend>AI address lookup</legend>
+    <label for="provider">Primary provider (tried first)</label>
+    <select id="provider">
+      <option value="openai">OpenAI</option>
+      <option value="gemini">Google Gemini</option>
+    </select>
+    <div class="row2">
+      <div>
+        <label for="openaiKey">OpenAI API key</label>
+        <input id="openaiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…" />
+      </div>
+      <div>
+        <label for="geminiKey">Gemini API key (optional)</label>
+        <input id="geminiKey" type="password" autocomplete="off" spellcheck="false" placeholder="AIza…" />
+      </div>
+    </div>
+    <p class="hint">Paste your <strong>OpenAI</strong> key (the one provided when you run this). The eSummons document for each
+       defendant is sent to the model with the question "what is this defendant's address?" and the answer goes in column D.
+       If you also paste a Gemini key, it is tried automatically when OpenAI refuses or finds nothing. Keys are stored locally
+       on this device.</p>
+    <p id="keySaved"></p>
+  </fieldset>
+
+  <div class="bar">
+    <button id="run">Run search</button>
+    <button id="stop" class="secondary" disabled style="background:#b91c1c">Stop</button>
+    <div id="status"></div>
+  </div>
+
+  <div id="resultsWrap" style="display:none">
+    <div class="results-head">
+      <h1 style="font-size:15px">Results</h1>
+      <span class="count" id="count"></span>
+    </div>
+    <table>
+      <thead>
+        <tr><th>A — Case Number</th><th>B — Case Style</th><th>C — Defendant(s)</th><th>D — Address</th><th>Document</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+
+    <p style="margin:16px 0 4px"><strong>Copy &amp; paste into your sheet</strong> — click in cell <strong>A3</strong> and paste.
+       Columns land in A (case number), B (case style), C (defendants) and D (address).</p>
+    <div class="bar">
+      <button id="copy" class="secondary">Copy to clipboard</button>
+      <span id="copied" class="count"></span>
+    </div>
+    <textarea id="tsv" readonly></textarea>
+  </div>
+
+  <details style="margin-top:22px">
+    <summary style="cursor:pointer; color:#64748b; font-size:12px">Troubleshooting: a step doesn't fill / scrape</summary>
+    <div style="margin-top:10px">
+      <p class="hint" style="font-size:12px; color:#475569">
+        The Broward Clerk results page and case page are matched by their on-screen labels. If a column comes back blank,
+        the page's layout differs from what the extension expects. To fix it precisely:
+        <strong>1)</strong> in the Broward tab, open the page that misbehaved (the results list, or one case page);
+        <strong>2)</strong> come back here and click <em>Capture Broward page</em>;
+        <strong>3)</strong> copy the box below and send it over.
+      </p>
+      <div class="bar">
+        <button id="debug" class="secondary">Capture Broward page</button>
+        <button id="debugClick" class="secondary">Capture document open</button>
+        <button id="copyDebug" class="secondary">Copy capture</button>
+        <span id="debugMsg" class="count"></span>
+      </div>
+      <p class="hint" style="font-size:11px">
+        <strong>Capture document open</strong>: in the Broward tab open a case so its Event(s) &amp; Document(s) list is showing,
+        then click this — it clicks the first eSummons document icon and reports exactly what opens, so the document link can be
+        wired up.
+      </p>
+      <p class="hint" style="font-size:11px; margin-top:12px">
+        <strong>Test document URL</strong>: paste one of the Document links above to see exactly what its download returns
+        (PDF vs HTML/login page) and the address result.
+      </p>
+      <div class="bar">
+        <input id="testUrl" placeholder="https://www.browardclerk.org/…document…" style="flex:1" />
+        <button id="testDoc" class="secondary">Test</button>
+      </div>
+      <textarea id="debugOut" readonly style="height:200px"></textarea>
+    </div>
+  </details>
+
+  <script src="app.js"></script>
+</body>
+</html>
