@@ -2,7 +2,7 @@
 // drives it across page navigations (the site is server-rendered, so each step
 // is a separate page load):
 //   { type: 'FILL_BUSINESS_FORM', businessName, fromDate, toDate } -> { captchaPresent }
-//   { type: 'CAPTCHA_STATUS' }   -> { solved }
+//   { type: 'CAPTCHA_STATUS' }   -> { solved, present, kind, error }
 //   { type: 'SUBMIT_SEARCH' }    -> { resultsUrlHint }
 //   { type: 'PARSE_RESULTS' }    -> { cases: [...] }
 //   { type: 'OPEN_CASE', index } -> clicks the Nth case (navigates)
@@ -212,20 +212,76 @@ async function fillSearch(msg) {
     if (msg.fromDate) { const d = document.querySelector(SEL.dateFromInput); if (d && !norm(d.value)) setNativeValue(d, toBrowardDate(msg.fromDate)); }
     if (msg.toDate) { const d = document.querySelector(SEL.dateToInput); if (d && !norm(d.value)) setNativeValue(d, toBrowardDate(msg.toDate)); }
   }
-  return { captchaPresent: captchaPresent(cfg) };
+  return { captchaPresent: captchaPresent(cfg), captchaKind: captchaKind(cfg) };
+}
+
+// ----------------------------- captcha -------------------------------------
+// The search forms have carried two different challenge widgets. Google
+// reCAPTCHA needs a human to click "I'm not a robot". Cloudflare Turnstile,
+// which the site uses now, normally passes on its own and just renders
+// "Success!" — so it is a wall we can search straight through unless it is
+// actually reporting an error. Both drop a token into a hidden field.
+const TURNSTILE_SEL =
+  '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], input[id^="cf-chl-widget"]';
+const RECAPTCHA_SEL = '.g-recaptcha, iframe[src*="recaptcha"]';
+const TOKEN_SEL =
+  'textarea[name="g-recaptcha-response"], [id^="g-recaptcha-response"], ' +
+  '[name="cf-turnstile-response"], input[id^="cf-chl-widget"]';
+
+function formScope(cfg) {
+  return (cfg && document.querySelector(cfg.form)) || document.querySelector(SEL.businessForm) || document;
+}
+
+// "" | "turnstile" | "recaptcha". Turnstile is checked first because the site
+// reuses the same #RecaptchaField* containers for whichever widget it renders.
+function captchaKind(cfg) {
+  if (document.querySelector(TURNSTILE_SEL)) return "turnstile";
+  if (document.querySelector(RECAPTCHA_SEL)) return "recaptcha";
+  if (cfg && document.querySelector(cfg.recaptcha)) return "recaptcha";
+  return "";
 }
 
 function captchaPresent(cfg) {
-  return !!(cfg && document.querySelector(cfg.recaptcha)) ||
-    !!document.querySelector('.g-recaptcha, iframe[src*="recaptcha"]');
+  return !!captchaKind(cfg);
 }
 
-// reCAPTCHA writes the solved token into a hidden textarea inside the active
-// form once the user passes the "I'm not a robot" check.
 function captchaToken(cfg) {
-  const scope = (cfg && document.querySelector(cfg.form)) || document.querySelector(SEL.businessForm) || document;
-  const tas = scope.querySelectorAll('textarea[name="g-recaptcha-response"], [id^="g-recaptcha-response"]');
-  for (const ta of tas) { const v = norm(ta.value); if (v) return v; }
+  const scope = formScope(cfg);
+  for (const el of scope.querySelectorAll(TOKEN_SEL)) { const v = norm(el.value); if (v) return v; }
+  // Some widgets render outside the <form> they belong to.
+  if (scope !== document) {
+    for (const el of document.querySelectorAll(TOKEN_SEL)) { const v = norm(el.value); if (v) return v; }
+  }
+  return "";
+}
+
+function isVisible(el) {
+  if (!el) return false;
+  const r = el.getBoundingClientRect();
+  if (!r.width || !r.height) return false;
+  const cs = getComputedStyle(el);
+  return cs.visibility !== "hidden" && cs.display !== "none";
+}
+
+const CAPTCHA_ERR_RE =
+  /(verification|challenge|captcha|turnstile)[^.]{0,60}?(fail|error|expire|timed out|could not|couldn'?t)|error\s*code\s*[:#]?\s*\d|please\s+(complete|verify|solve)[^.]{0,40}(captcha|verification|challenge|robot)/i;
+
+// A Turnstile wall that passed silently is fine to search through; one that is
+// showing an error (or never rendered) still needs a human. Returns the message
+// so the status line can say what went wrong, or "" when nothing is wrong.
+function captchaError(cfg) {
+  const sel = '.field-validation-error, .validation-summary-errors, .text-danger, .alert-danger, [role="alert"]';
+  const nodes = new Set([...formScope(cfg).querySelectorAll(sel), ...document.querySelectorAll(sel)]);
+  for (const el of nodes) {
+    const t = norm(el.textContent);
+    if (t && CAPTCHA_ERR_RE.test(t) && isVisible(el)) return t.slice(0, 160);
+  }
+  // Container present but the widget never drew itself into it.
+  for (const box of document.querySelectorAll(".cf-turnstile")) {
+    if (!box.querySelector("iframe") && !box.querySelector('[name="cf-turnstile-response"]')) {
+      return "Cloudflare widget did not load";
+    }
+  }
   return "";
 }
 
@@ -938,7 +994,9 @@ function debugDump() {
     resultRowCount: resultRows().length,
     parsedResults: parseResults().slice(0, 5),
     captchaPresent: captchaPresent(),
+    captchaKind: captchaKind(),
     captchaSolved: !!captchaToken(),
+    captchaError: captchaError(),
     caseNumberOnPage: caseNumberOnPage(),
     caseStyleOnPage: caseStyleOnPage(),
     defendants: extractDefendants(),
@@ -987,7 +1045,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     try {
       if (msg.type === "PING") sendResponse({ ok: true, url: location.href });
       else if (msg.type === "FILL_BUSINESS_FORM" || msg.type === "FILL_SEARCH") sendResponse({ ok: true, ...(await fillSearch(msg)) });
-      else if (msg.type === "CAPTCHA_STATUS") { const cfg = searchCfg(msg.searchType); sendResponse({ ok: true, solved: !!captchaToken(cfg), present: captchaPresent(cfg) }); }
+      else if (msg.type === "CAPTCHA_STATUS") {
+        const cfg = searchCfg(msg.searchType);
+        sendResponse({ ok: true, solved: !!captchaToken(cfg), present: captchaPresent(cfg), kind: captchaKind(cfg), error: captchaError(cfg) });
+      }
       else if (msg.type === "SUBMIT_SEARCH") sendResponse({ ok: true, ...submitSearch(searchCfg(msg.searchType)) });
       else if (msg.type === "PARSE_RESULTS") sendResponse({ ok: true, cases: parseResults() });
       else if (msg.type === "OPEN_CASE") sendResponse({ ok: true, ...openCaseByIndex(msg.index) });

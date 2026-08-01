@@ -7,7 +7,7 @@ filing-date range, opens each case, reads its **defendants** and each defendant'
 Google sign-in / OAuth.**
 
 The extension opens its own page in a tab. You type the search there, click **Run
-search**, solve the site's reCAPTCHA when prompted, and it produces a block you
+search**, clear the site's captcha wall if it ever asks, and it produces a block you
 copy into your sheet at **A3**:
 
 | Column | Value |
@@ -24,10 +24,13 @@ From / Date To); the same three values go in the extension's Search box.
 
 1. Opens `…/Web2/CaseSearchECA/Index/?AccessLevel=ANONYMOUS`, switches to the
    **Business Name** tab, fills the Business Name + Date From + Date To.
-2. **reCAPTCHA wall** — the site requires you to click *"I'm not a robot"*. The
-   extension cannot click Google's cross-origin checkbox for you, so it waits
-   (status: *"Click 'I'm not a robot' in the Broward tab…"*) until you solve it,
-   then submits the search.
+2. **Challenge wall** — the site now fronts the search with **Cloudflare
+   Turnstile**, which clears itself and just shows *"Success!"*; there is
+   nothing to click. The extension gives it ~15s, then submits the search
+   regardless, and only stops to ask you if the widget is showing an actual
+   error. If the site ever falls back to Google's **reCAPTCHA** checkbox, the
+   old behaviour still applies: it waits (status: *"solve the 'I'm not a robot'
+   captcha…"*) up to 3 minutes for you to click it.
 3. On the results list it reads every case row (Case Number + Case Style).
 4. For each case it opens the case page and, in **Party(ies)**, collects every
    **Defendant** name that does **not** contain *Association, Bank, Unknown,
@@ -61,8 +64,8 @@ There is no Google Cloud project, OAuth client, or consent screen.
 2. Paste your **OpenAI API key** (stored locally on this device).
 3. Enter the **Business Name** (A1), **Date From** (B1) and **Date To** (C1).
 4. Click **Run search**. A Broward tab opens and the form is filled.
-5. **Solve the reCAPTCHA** in that Broward tab when the status asks you to.
-   **Keep that tab in front** — the extension drives the live page.
+5. The Cloudflare check clears on its own — only step in if the status asks you
+   to. **Keep that tab in front** — the extension drives the live page.
 6. Progress shows on the extension's page; rows stream in as cases are read.
 7. When it's done, click **Copy to clipboard**, then in your sheet click cell
    **A3** and paste. Values land in columns A, B, C and D.
@@ -88,7 +91,8 @@ vendor/           pdf.js (pdf.min.mjs, pdf.worker.min.mjs)
 
 The search form fields are confirmed from the live page (`#BusiName`,
 `#filingDateOnOrAfterB`, `#filingDateOnOrBeforeB`, `#businessSearchForm`,
-reCAPTCHA `RecaptchaField2`). The **results table**, **case page** (Party(ies),
+captcha container `RecaptchaField2`, which now holds a Cloudflare Turnstile
+widget rather than a reCAPTCHA). The **results table**, **case page** (Party(ies),
 Event(s) & Document(s)) and the **eSummons document icon** are matched by their
 on-screen labels from the screenshots, because those pages are behind the
 captcha and couldn't be inspected directly. If one of those steps comes back

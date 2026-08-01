@@ -1,8 +1,9 @@
 // Service worker: orchestrates the whole run.
 //  1. Clicking the toolbar icon opens the extension's own page (app.html).
 //  2. That page collects the Business Name + date range and sends a RUN message.
-//  3. We open the Broward Clerk ECA site, fill the Business Name search, wait for
-//     the user to pass the reCAPTCHA, and submit.
+//  3. We open the Broward Clerk ECA site, fill the Business Name search, clear
+//     the site's challenge wall (Cloudflare Turnstile passes itself; an
+//     interactive reCAPTCHA waits on the user), and submit.
 //  4. On the results page we read each case row, then drive the tab to open each
 //     case, read its defendants, and for each defendant open the eSummons
 //     document to pull the defendant's address (read in an offscreen document).
@@ -13,7 +14,8 @@
 importScripts("config.js");
 
 const INDEX_URL = "https://www.browardclerk.org//Web2/CaseSearchECA/Index/?AccessLevel=ANONYMOUS";
-const CAPTCHA_WAIT_MS = 180000; // keep waiting up to 3 min for the user to solve it
+const CAPTCHA_WAIT_MS = 180000;  // interactive challenge: up to 3 min for the user to solve it
+const TURNSTILE_WAIT_MS = 15000; // Cloudflare passes itself; short grace period, then just search
 
 // ---- cancellation (Stop button) ---------------------------------------------
 let CANCEL = false;
@@ -925,8 +927,8 @@ async function startRun(params) {
 }
 
 // Batch mode: open Broward once, then for each query (business name, case number,
-// or citation number) fill the matching search tab, wait for you to solve the
-// captcha if the site challenges, submit, and scrape every case found.
+// or citation number) fill the matching search tab, clear the challenge wall if
+// the site puts one up, submit, and scrape every case found.
 async function runBatch(searchType, queries, fromDate, toDate) {
   const aiConfig = await loadAiConfig();
   const hasKey = !!(aiConfig.openaiKey || aiConfig.geminiKey || aiConfig.key);
@@ -950,16 +952,38 @@ async function runBatch(searchType, queries, fromDate, toDate) {
     await pingContent(tab.id);
     await sendToContent(tab.id, { type: "FILL_SEARCH", searchType, query, fromDate, toDate });
 
-    // Wait for the reCAPTCHA token (you solve the checkbox; we can't, cross-origin).
-    let solved = false;
-    try { solved = (await sendToContent(tab.id, { type: "CAPTCHA_STATUS", searchType })).solved; } catch (_) {}
-    if (!solved) {
-      await setStatus(`${tag} — solve the "I'm not a robot" captcha in the Broward tab…`, "warn");
+    // Clear the challenge wall. Cloudflare Turnstile passes on its own (the
+    // widget just shows "Success!"), so we give it a few seconds and then
+    // search anyway unless it is actually reporting an error. Google reCAPTCHA
+    // still needs you to click the checkbox; we can't, cross-origin.
+    const askCaptcha = async () => {
+      try { return await sendToContent(tab.id, { type: "CAPTCHA_STATUS", searchType }); }
+      catch (_) { return { solved: false, present: false, kind: "", error: "" }; }
+    };
+    const waitCaptcha = async (limit) => {
       const start = Date.now();
-      while (!solved && Date.now() - start < CAPTCHA_WAIT_MS) {
+      let st = await askCaptcha();
+      while (!st.solved && Date.now() - start < limit) {
         ckCancel();
         await sleep(1000);
-        try { solved = (await sendToContent(tab.id, { type: "CAPTCHA_STATUS", searchType })).solved; } catch (_) {}
+        st = await askCaptcha();
+      }
+      return st;
+    };
+
+    let st = await askCaptcha();
+    if (!st.solved && st.present) {
+      if (st.kind === "turnstile") {
+        await setStatus(`${tag} — waiting for the Cloudflare check…`, "info");
+        st = await waitCaptcha(TURNSTILE_WAIT_MS);
+        // Silent pass (or still working) is fine — only a visible error needs you.
+        if (!st.solved && st.error) {
+          await setStatus(`${tag} — Cloudflare check failed (${st.error}). Clear it in the Broward tab…`, "warn");
+          st = await waitCaptcha(CAPTCHA_WAIT_MS);
+        }
+      } else {
+        await setStatus(`${tag} — solve the "I'm not a robot" captcha in the Broward tab…`, "warn");
+        st = await waitCaptcha(CAPTCHA_WAIT_MS);
       }
     }
 
@@ -985,7 +1009,7 @@ async function runBatch(searchType, queries, fromDate, toDate) {
       rows.push(row);
       await processCaseOnTab(tab.id, row, tag, aiConfig, hasKey, rows);
     } else {
-      await setStatus(`${tag} — no case found (captcha not solved in time, or no match). Continuing…`, "warn");
+      await setStatus(`${tag} — no case found (no match, or the challenge wall blocked the search). Continuing…`, "warn");
     }
   }
 
