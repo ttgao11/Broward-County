@@ -44,7 +44,24 @@ From / Date To); the same three values go in the extension's Search box.
    OpenAI** (Files API) and OCR'd server-side by `OPENAI_OCR_MODEL`
    (`gpt-4o` by default, set in `config.js`) as a last resort. The uploaded file
    is deleted from OpenAI right after the answer comes back.
-7. Repeats for every case, streaming rows into the table as it goes.
+7. **Complaint fallback** — if the case has **no eSummons** (nothing matched, not
+   even the case-style fallback name), or the summons it found yields no address,
+   it opens the **Complaint (eFiled)** from the docket instead. Filed with the
+   complaint is the promissory **NOTE**, and the property address is printed on
+   it directly above the `[Property Address]` label. The reader looks for the
+   NOTE on the **4th–7th page** first (then anywhere else in the filing), reads
+   the address off that page's text layer when the PDF has one — no model call
+   needed — and otherwise sends just those pages to the model. If the filing has
+   no NOTE at all, it falls back to the address the complaint itself states
+   (*"commonly known as …"*, *"the real property located at …"*). Rows filled
+   this way are marked *"from the Complaint (Note page)"* in the address note.
+
+   **Note on paging:** the ECA viewer (`PDF.aspx`) serves **one page per
+   request** — it is a toolbar with First/Next around a single-page embed — so
+   the extension walks the pages itself (up to 30) and stitches them into one
+   document before looking for the NOTE. Without that it only ever saw page 1,
+   which is the cover page of the complaint.
+8. Repeats for every case, streaming rows into the table as it goes.
 
 ---
 

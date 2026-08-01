@@ -8,6 +8,7 @@
 //   { type: 'OPEN_CASE', index } -> clicks the Nth case (navigates)
 //   { type: 'EXTRACT_CASE' }     -> { caseNumber, style, defendants, docs }
 //   { type: 'OPEN_DOC', defendant } -> clicks that defendant's eSummons icon
+//   { type: 'COMPLAINT_DOCS' }   -> { refs } complaint documents (eSummons fallback)
 //   { type: 'GO_BACK' }          -> history.back() to the results list
 //   { type: 'DEBUG' } / 'DEBUG_CLICK' / 'CAPTURE_PDF'  -> tuning helpers
 //
@@ -35,6 +36,13 @@ const SEL = {
   // A docket row that is a summons issuance, however the site spells it:
   // "eSummons Issuance", "e-Summons", "Summons Issued/Filed", etc.
   summonsRe: /e-?summons|summons\s*(?:issu|filed|e-?filed|-\s*issu)/i,
+  // The Complaint that opened the case — "Complaint (eFiled)" most of the time.
+  // Read as a fallback when the case has no eSummons: the promissory Note filed
+  // with the Complaint carries the property address.
+  complaintRe: /\bcomplaint\b/i,
+  // Docket rows that mention the complaint but are not it (an answer to it, a
+  // motion about it, the return of service on it).
+  notComplaintRe: /\b(answer|response|reply|motion|order|notice|affidavit|return\s+of\s+service|certificate|memorandum|opposition)\b/i,
   partiesLabels: ["party(ies)", "parties", "party"],
   eventsLabels: ["event(s) & document(s)", "events & documents", "event(s)", "events", "dockets"],
   waitTimeout: 25000,
@@ -606,6 +614,56 @@ function allEsummonsDocRefs() {
   return out;
 }
 
+// ----------------------------- complaint fallback --------------------------
+// Cases with no eSummons still have the Complaint on the docket, and the
+// promissory Note filed with it prints the property address. Rank the docket's
+// complaint rows so the plain "Complaint (eFiled)" wins over anything that
+// merely mentions a complaint.
+function complaintScore(r) {
+  const t = norm(r.textContent);
+  if (!SEL.complaintRe.test(t)) return 0;
+  let s = 1;
+  if (/complaint\s*\(\s*e-?filed\s*\)/i.test(t)) s = 3;
+  else if (/(?:^|[\s|>:-])complaint\b/i.test(t)) s = 2;
+  // An amended complaint may not re-attach the exhibits, so the original wins.
+  if (/\b(amended|supplemental)\b/i.test(t)) s -= 0.25;
+  if (SEL.notComplaintRe.test(t)) s -= 1.5;
+  return s;
+}
+
+function complaintRows(minScore) {
+  const scored = [];
+  for (const r of document.querySelectorAll("tr, [role='row']")) {
+    const s = complaintScore(r);
+    if (s >= (minScore || 0.01)) scored.push({ r, s });
+  }
+  scored.sort((a, b) => b.s - a.s);
+  return scored.map((x) => x.r);
+}
+
+function complaintRowsAny() {
+  return Array.from(document.querySelectorAll("tr, [role='row']")).some((r) => complaintScore(r) > 0);
+}
+
+// Every complaint document in the case that carries a usable reference, best
+// candidate first. Each `viewer` token is single-use, so the caller must not
+// replay one it has already spent.
+function allComplaintDocRefs() {
+  const out = [];
+  const seen = new Set();
+  // 1.5 keeps out the rows that only mention a complaint (an answer to it, a
+  // motion about it) — those carry no Note.
+  for (const r of complaintRows(1.5)) {
+    const ref = docRefInRow(r);
+    if (!ref) continue;
+    const key = ref.viewer || ref.url;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...ref, label: norm(r.textContent).slice(0, 120) });
+  }
+  return out;
+}
+
 // The clickable icon (for the debug "Capture document open" helper only).
 function docIconInRow(row) {
   const cells = Array.from(row.children);
@@ -656,14 +714,17 @@ async function extractCase() {
   // Genuinely wait for the Event(s) & Document(s) rows to be present (the section
   // may render lazily when revealed). Keep re-revealing while we wait.
   await waitFor(() => {
-    if (esummonsRowsAny()) return true;
+    // A case with no summons at all is normal — the complaint rows are enough to
+    // know the docket has rendered, so don't sit out the full timeout for it.
+    if (esummonsRowsAny() || complaintRowsAny()) return true;
     revealSection(SEL.eventsLabels);
     return null;
   }, { label: "events", timeout: 8000 }).catch(() => null);
   const caseNumber = caseNumberOnPage();
   const style = caseStyleOnPage();
   const docs = collectDefendantDocs(defendants);
-  return { caseNumber, style, defendants, docs };
+  const complaints = allComplaintDocRefs().slice(0, 3);
+  return { caseNumber, style, defendants, docs, complaints };
 }
 
 function esummonsRowsAny() {
@@ -745,6 +806,35 @@ function docUrlsInHtml(html, base) {
   return out;
 }
 
+// PDF.aspx serves ONE page per request — the viewer is a toolbar with
+// First/Next around a single-page <embed> — so a 30-page complaint comes back as
+// page 1 unless we walk the pages ourselves. Derive page-N URLs from the
+// document URL: an existing page-ish query param, a trailing /N path segment,
+// or, failing both, an appended &page=N.
+const PAGE_PARAM_RE = /^(page|pg|p|pagenumber|pageindex|pageno|pagenum|pn)$/i;
+
+function pageUrlVariants(url) {
+  const out = [];
+  let u;
+  try { u = new URL(url, location.href); } catch (_) { return out; }
+  for (const key of Array.from(u.searchParams.keys())) {
+    const v = u.searchParams.get(key);
+    if (PAGE_PARAM_RE.test(key) && /^\d+$/.test(v)) {
+      out.push({ current: parseInt(v, 10), make: (n) => { const x = new URL(u.href); x.searchParams.set(key, String(n)); return x.href; } });
+    }
+  }
+  const mPath = u.pathname.match(/^(.*\/)(\d+)$/);
+  if (mPath) {
+    out.push({ current: parseInt(mPath[2], 10), make: (n) => { const x = new URL(u.href); x.pathname = mPath[1] + n; return x.href; } });
+  }
+  out.push({ current: 1, make: (n) => { const x = new URL(u.href); x.searchParams.set("page", String(n)); return x.href; } });
+  return out;
+}
+
+// Cheap identity for a downloaded page, to spot a server that ignores the page
+// parameter and keeps handing back the same one.
+function pageKey(b64) { return b64.length + ":" + b64.slice(0, 96); }
+
 function viewerDocCandidates() {
   const urls = [];
   const add = (u) => { if (!u) return; try { const a = new URL(u, location.href).href; if (!urls.includes(a)) urls.push(a); } catch (_) {} };
@@ -761,14 +851,33 @@ function viewerDocCandidates() {
     const m = s.match(/['"]([^'"]*(?:pdf|image|document|download|allpages)[^'"]*\.aspx[^'"]*)['"]/i);
     if (m) add(m[1]);
   }
-  return urls;
+  // A "view/download all pages" URL hands back the whole document in one
+  // request, so it beats walking page by page — try those first.
+  return urls.sort((a, b) => wholeDocRank(b) - wholeDocRank(a));
 }
 
-async function downloadViewerDoc(timeout) {
+function wholeDocRank(u) {
+  return /allpages|all_pages|all=|download|entire|full|multipage/i.test(u) ? 1 : 0;
+}
+
+const MAX_VIEWER_PAGES = 30; // a complaint with its exhibits; stops early anyway
+
+async function downloadViewerDoc(timeout, maxPages) {
   const diag = { tried: [] };
   const docs = [];
   const seen = new Set();
+  const seenPages = new Set();
   const deadline = Date.now() + (timeout || 15000);
+  let docUrl = ""; // the URL page 1 came from — the one we page-walk
+
+  const take = (buf, ct, sm) => {
+    const b64 = abToB64(buf);
+    const k = pageKey(b64);
+    if (seenPages.has(k)) return false;
+    seenPages.add(k);
+    docs.push({ b64, mime: sm || ct });
+    return true;
+  };
 
   const grab = async (url, depth) => {
     if (seen.has(url) || Date.now() > deadline || docs.length) return;
@@ -781,7 +890,7 @@ async function downloadViewerDoc(timeout) {
       const sm = sniffMime(buf);
       rec.status = r.status; rec.ct = ct; rec.bytes = buf.byteLength; rec.sniff = sm;
       if ((sm || /^application\/pdf$|^image\//.test(ct)) && buf.byteLength > 1500) {
-        docs.push({ b64: abToB64(buf), mime: sm || ct });
+        if (take(buf, ct, sm)) docUrl = url;
       } else if (depth < 2) {
         const html = new TextDecoder("utf-8").decode(buf).slice(0, 400000);
         const nested = docUrlsInHtml(html, url);
@@ -797,6 +906,32 @@ async function downloadViewerDoc(timeout) {
   const cands = viewerDocCandidates();
   diag.candidates = cands.map((u) => u.slice(0, 100));
   for (const u of cands) { await grab(u, 0); if (docs.length) break; }
+
+  // We now hold page 1. Walk the rest: try each URL-variant scheme in turn and
+  // keep the first that actually yields a DIFFERENT page. Stops on a repeat (the
+  // parameter is ignored), a non-document response (past the last page), or the
+  // deadline — so a one-page document costs exactly one extra request.
+  if (docs.length && docUrl) {
+    const cap = maxPages || MAX_VIEWER_PAGES;
+    for (const v of pageUrlVariants(docUrl)) {
+      const before = docs.length;
+      for (let n = v.current + 1; n < v.current + cap; n++) {
+        if (Date.now() > deadline) { diag.pageWalkStop = "deadline"; break; }
+        let r, buf;
+        try {
+          r = await fetch(v.make(n), { credentials: "include" });
+          if (!r.ok) { diag.pageWalkStop = "http " + r.status; break; }
+          buf = await r.arrayBuffer();
+        } catch (e) { diag.pageWalkStop = "fetch: " + String(e && e.message ? e.message : e); break; }
+        const ct = (r.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+        const sm = sniffMime(buf);
+        if (!(sm || /^application\/pdf$|^image\//.test(ct)) || buf.byteLength <= 1500) { diag.pageWalkStop = "not a document page"; break; }
+        if (!take(buf, ct, sm)) { diag.pageWalkStop = "repeated page " + n; break; }
+      }
+      if (docs.length > before) { diag.pageWalk = `+${docs.length - before} page(s)`; break; }
+    }
+  }
+
   diag.docs = docs.length;
   return { docs, diag };
 }
@@ -1001,6 +1136,7 @@ function debugDump() {
     caseStyleOnPage: caseStyleOnPage(),
     defendants: extractDefendants(),
     esummonsFound: esummonsRowsAny(),
+    complaintDocs: allComplaintDocRefs().map((r) => r.label),
     totalLinks: document.querySelectorAll("a").length,
     partyRows,
     esummonsElements: esummons,
@@ -1054,11 +1190,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       else if (msg.type === "OPEN_CASE") sendResponse({ ok: true, ...openCaseByIndex(msg.index) });
       else if (msg.type === "EXTRACT_CASE") sendResponse({ ok: true, ...(await extractCase()) });
       else if (msg.type === "OPEN_DOC") sendResponse({ ok: true, ...getDocForm(msg.defendant), parties: esummonsDiag() });
+      else if (msg.type === "COMPLAINT_DOCS") sendResponse({ ok: true, refs: allComplaintDocRefs().slice(0, 3) });
       else if (msg.type === "FETCH_DOC") sendResponse({ ok: true, ...(await fetchDoc(msg.url)) });
       else if (msg.type === "FETCH_DOC_POST") sendResponse({ ok: true, ...(await fetchDocPost(msg.action, msg.viewer)) });
       else if (msg.type === "SUBMIT_VIEWER") sendResponse({ ok: true, ...submitViewer(msg.action, msg.viewer) });
       else if (msg.type === "CAPTURE_VIEWER") sendResponse({ ok: true, ...(await captureViewer(msg.timeout || 12000)) });
-      else if (msg.type === "CAPTURE_VIEWER_DOC") sendResponse({ ok: true, ...(await downloadViewerDoc(msg.timeout || 15000)) });
+      else if (msg.type === "CAPTURE_VIEWER_DOC") sendResponse({ ok: true, ...(await downloadViewerDoc(msg.timeout || 15000, msg.maxPages)) });
       else if (msg.type === "CAPTURE_VIEWER_DEBUG") sendResponse({ ok: true, ...(await captureViewerDebug()) });
       else if (msg.type === "SCROLL_INFO") sendResponse({ ok: true, scrollHeight: Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement.scrollHeight), innerHeight: window.innerHeight, diag: viewerDiag() });
       else if (msg.type === "SCROLL_TO") { window.scrollTo(0, msg.y || 0); sendResponse({ ok: true }); }

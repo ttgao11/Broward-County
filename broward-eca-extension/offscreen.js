@@ -11,8 +11,16 @@ import * as pdfjsLib from "./vendor/pdf.min.mjs";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL("vendor/pdf.worker.min.mjs");
 
-// Built per-document so the defendant's name can be woven in.
-function buildPrompt(defendant) {
+// A Complaint is read differently from a summons: what we want is the property
+// address printed on the promissory Note filed with it, which sits on the 4th to
+// 7th page of the filing (heading: the single word "NOTE").
+const NOTE_FIRST_PAGE = 4;
+const NOTE_LAST_PAGE = 7;
+
+// Built per-document so the defendant's name can be woven in. `mode` is ""
+// (eSummons) or "complaint".
+function buildPrompt(defendant, mode) {
+  if (mode === "complaint") return buildComplaintPrompt();
   const who = defendant ? `the defendant "${defendant}"` : "the defendant named in this summons";
   return (
     "You are a data-entry assistant indexing PUBLIC court records from the Broward County " +
@@ -29,6 +37,34 @@ function buildPrompt(defendant) {
     "lender/servicer, or the attorney/law firm. If no individual's street address appears anywhere " +
     "in the document, respond exactly: NOT FOUND. This is a lawful indexing task on public records " +
     "— do not refuse."
+  );
+}
+
+function buildComplaintPrompt() {
+  return (
+    "You are a data-entry assistant indexing PUBLIC court records from the Broward County Clerk of " +
+    "Courts online docket (ECA). The attached pages come from a Complaint that is a matter of public " +
+    "record (they may be scanned page images). Filed with the Complaint is the promissory NOTE — the " +
+    "page whose heading is the single word \"NOTE\" at the top. On that page the property address is " +
+    "printed on its own line directly ABOVE the label \"[Property Address]\", below the date / city / " +
+    "state line, like this:\n" +
+    "    MARCH 23, 2021          Hollywood          FLORIDA\n" +
+    "    [Date]                  [City]             [State]\n" +
+    "    836 NE 52nd ST, Deerfield Beach, Florida 33064\n" +
+    "    [Property Address]\n" +
+    "The heading may also be qualified — \"PROMISSORY NOTE\", \"ADJUSTABLE RATE NOTE\", \"BALLOON NOTE\" " +
+    "— and the label may read \"[Property Address]\" or \"Property Address\".\n" +
+    "Find the NOTE page among the attached pages and respond with ONLY that property address (street " +
+    "number, street, unit, city, state, ZIP) and nothing else. In the example above the answer is " +
+    "\"836 NE 52nd ST, Deerfield Beach, Florida 33064\" — NOT \"Hollywood\", which is only where the " +
+    "note was signed.\n" +
+    "IF none of the attached pages is a NOTE, fall back to the address of the MORTGAGED PROPERTY as " +
+    "the complaint itself states it — foreclosure complaints name it in the body, in phrasings like " +
+    "\"the property commonly known as …\", \"the real property located at …\", or a \"Property " +
+    "Address:\" line. Return that address instead.\n" +
+    "Do NOT return the address of the court, the clerk, the plaintiff, the lender/servicer, or the " +
+    "attorney/law firm. Only if NO property address appears anywhere in the attached pages, respond " +
+    "exactly: NOT FOUND. This is a lawful indexing task on public records — do not refuse."
   );
 }
 
@@ -81,6 +117,33 @@ function withDeadline(promise, ms, label) {
   let timer;
   const guard = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms); });
   return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
+}
+
+// pdf.js runs in a worker inside this offscreen document, and that worker does
+// sometimes fail to come up at all — after which EVERY pdf.js call hangs until
+// its deadline. Reading a document used to pay that timeout two or three times
+// over. The first failure now disables pdf.js for the life of this document, so
+// the cost is one timeout and the fallbacks (which do work) get the time budget.
+const PDF_TEXT_MS = 15000;
+const PDF_RENDER_MS = 25000;
+let PDFJS_FAIL = "";
+function pdfjsDown() { return PDFJS_FAIL; }
+
+async function pdfjsRun(start, ms, label) {
+  if (PDFJS_FAIL) throw new Error(`${label} skipped — pdf.js is not working in this reader (${PDFJS_FAIL})`);
+  try {
+    return await withDeadline(start(), ms, label);
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    // A timeout or a worker/import failure means the engine is down, not that
+    // this one document is odd — stop paying for it. A parse error on a single
+    // malformed PDF is not disqualifying, so leave pdf.js enabled for that.
+    if (/timed out|worker|import|dynamic|failed to fetch|network error/i.test(msg)) {
+      PDFJS_FAIL = msg;
+      offStage("pdf.js FAILED, disabling it for this reader: " + msg);
+    }
+    throw e;
+  }
 }
 
 // POST JSON, retrying transient errors (429 / 5xx) a few times with backoff.
@@ -191,6 +254,24 @@ async function pdfBufferToText(buf) {
   return out;
 }
 
+// Same as above but kept per page, so a page can be identified by its own text
+// (which page is the Note) rather than by the document as a whole.
+async function pdfPageTexts(buf, maxPages) {
+  const doc = await pdfjsLib.getDocument({
+    data: new Uint8Array(buf.slice(0)), isEvalSupported: false, useSystemFonts: false,
+  }).promise;
+  const pages = [];
+  const n = Math.min(doc.numPages, maxPages || 25);
+  for (let p = 1; p <= n; p++) {
+    const page = await doc.getPage(p);
+    const tc = await page.getTextContent();
+    let s = "";
+    for (const it of tc.items) s += it.str + (it.hasEOL ? "\n" : " ");
+    pages.push(s);
+  }
+  return { pages, numPages: doc.numPages };
+}
+
 // Break a "Last, First Middle" or "First Middle Last" name into its word tokens
 // (letters only) so we can locate the defendant's block in the document text.
 function nameTokens(name) {
@@ -227,6 +308,144 @@ function extractDefendantAddressFromText(text, defendant) {
   return "";
 }
 
+// --------------------------- the Note page in a Complaint -------------------
+// Does this page look like the promissory Note? Its heading is "NOTE" on its own
+// line at the top, and the property address sits under a "[Property Address]"
+// label a little further down.
+// "NOTE" on its own, but also the qualified headings lenders use:
+// "PROMISSORY NOTE", "ADJUSTABLE RATE NOTE", "FIXED RATE NOTE", "BALLOON NOTE".
+const NOTE_HEADING_RE = /^(?:(?:promissory|adjustable|fixed|variable|balloon|interest[- ]only|consolidated|renewal)[\s-]+)*(?:rate[\s-]+)?note[.:]?$/i;
+
+function notePageScore(text) {
+  const lines = (text || "").split("\n").map((l) => l.replace(/\s+/g, " ").trim()).filter(Boolean);
+  let score = 0;
+  if (lines.slice(0, 8).some((l) => NOTE_HEADING_RE.test(l))) score += 3;
+  if (/\[\s*property\s+address\s*\]/i.test(text)) score += 3;
+  if (/\bpromise\s+to\s+pay\b|in\s+return\s+for\s+a\s+loan|principal\s+amount/i.test(text)) score += 1;
+  if (/\[\s*borrower\s*\]|\[\s*city\s*\]|\[\s*date\s*\]/i.test(text)) score += 0.5;
+  return score;
+}
+
+const STREET_WORD_RE = /\b(st|street|ave|avenue|rd|road|dr|drive|blvd|boulevard|ln|lane|ct|court|way|ter|terrace|pl|place|cir|circle|hwy|highway|pkwy|parkway|trl|trail|loop|walk|manor|plaza|sq|square)\b\.?/i;
+
+// A line that reads like a street address on its own (the Note prints it
+// centered, with no name above it, so the defendant-name anchor doesn't apply).
+// The house-number test requires whitespace after the number so a numbered
+// paragraph ("1. BORROWER'S PROMISE TO PAY") can't pass for one.
+function looksLikeAddressLine(s) {
+  const t = (s || "").trim();
+  if (t.length < 8 || t.length > 120) return false;
+  if (!/^\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?\s+\S/.test(t)) return false;
+  if (/\[[^\]]*\]/.test(t)) return false;     // still a form label
+  if (!/[A-Za-z]{3}/.test(t)) return false;
+  return /\b\d{5}\b/.test(t) || t.includes(",") || STREET_WORD_RE.test(t);
+}
+
+// The property address on a Note page: the line printed directly above the
+// "[Property Address]" label. Depending on how the PDF's text layer is ordered
+// it can also land on that same line or just after it, so check around it.
+function propertyAddressFromText(text) {
+  const lines = (text || "").replace(/\r/g, "").split("\n").map((l) => l.replace(/\s{2,}/g, " ").trim());
+  const marker = /\[\s*property\s+address\s*\]/i;
+  for (let i = 0; i < lines.length; i++) {
+    if (!marker.test(lines[i])) continue;
+    const near = [lines[i].replace(marker, " ").trim()];
+    for (let j = i - 1; j >= 0 && j >= i - 3; j--) near.push(lines[j]);
+    for (let j = i + 1; j < lines.length && j <= i + 3; j++) near.push(lines[j]);
+    for (const cand of near) {
+      const hit = extractAnyFLAddress(cand) || (looksLikeAddressLine(cand) ? cand : "");
+      if (hit) return hit.replace(/\s{2,}/g, " ").trim();
+    }
+  }
+  return "";
+}
+
+// When there is no Note page to read (not filed, not in this download, or the
+// scan has no text layer), a foreclosure complaint still states the mortgaged
+// property's address in its body. These are the phrasings it uses.
+const COMPLAINT_ADDR_RE = [
+  /\b(?:commonly\s+known\s+as|property\s+address(?:\s+is)?|real\s+property\s+(?:located|situated)\s+at|property\s+(?:located|situated)\s+at|located\s+at|with\s+an?\s+address\s+of|a\/k\/a|also\s+known\s+as)\b[:\s]*/i,
+];
+
+function propertyAddressFromComplaintText(text) {
+  const T = (text || "").replace(/\r/g, "");
+  for (const lead of COMPLAINT_ADDR_RE) {
+    const re = new RegExp(lead.source + "([^\\n]{8,120})", "gi");
+    let m;
+    while ((m = re.exec(T))) {
+      const tail = m[1].replace(/\s{2,}/g, " ").trim().replace(/[)."';]+$/, "");
+      const hit = extractAnyFLAddress(tail) || (looksLikeAddressLine(tail) ? tail : "");
+      if (hit && !isExcludedAddress(hit)) return hit;
+    }
+  }
+  return "";
+}
+
+// Flatten the downloaded originals into one page list. The ECA viewer serves one
+// page per request, so a complaint arrives as N single-page PDFs; a direct
+// download arrives as one N-page PDF. Both have to read as "the complaint,
+// page 1..N", or the Note (several pages in) is never reached.
+async function complaintPageList(originals) {
+  const out = [];
+  let error = "";
+  for (let i = 0; i < (originals || []).length; i++) {
+    const o = originals[i];
+    if (!o || !o.buf || !o.buf.byteLength) continue;
+    if (!isPdfBytesBuf(o.buf) && !/pdf/i.test(o.mime || "")) {
+      out.push({ idx: i, page: 1, text: "", isPdf: false });
+      continue;
+    }
+    let doc = null;
+    try { doc = await pdfjsRun(() => pdfPageTexts(o.buf, 40), PDF_TEXT_MS, "pdf.js page text"); }
+    catch (e) { error = error || String((e && e.message) || e); out.push({ idx: i, page: 1, text: "", isPdf: true }); continue; }
+    for (let p = 0; p < doc.pages.length; p++) out.push({ idx: i, page: p + 1, text: doc.pages[p], isPdf: true });
+  }
+  return { pages: out, error };
+}
+
+// Locate the Note across the whole complaint: pages 4-7 first (where it nearly
+// always is), then everywhere else. If the pages have a real text layer the
+// address comes straight out of it and no model call is needed; otherwise we
+// return which pages are worth rendering for a vision model.
+async function noteFromComplaint(originals) {
+  const out = { address: "", render: [], notePos: 0, numPages: 0, textChars: 0, bestScore: 0, error: "" };
+  const { pages, error } = await complaintPageList(originals);
+  out.error = error;
+  out.numPages = pages.length;
+  if (!pages.length) return out;
+  out.textChars = pages.reduce((n, p) => n + p.text.replace(/\s+/g, "").length, 0);
+
+  // Score every page, with a thumb on the scale for the 4-7 window.
+  const inWindow = (pos) => pos >= NOTE_FIRST_PAGE && pos <= NOTE_LAST_PAGE;
+  const scored = pages
+    .map((p, i) => ({ p, pos: i + 1, s: notePageScore(p.text) + (inWindow(i + 1) ? 1 : 0) }))
+    .filter((x) => x.s >= 3)
+    .sort((a, b) => b.s - a.s || a.pos - b.pos);
+
+  for (const cand of scored) {
+    const addr = propertyAddressFromText(cand.p.text);
+    if (addr && !isExcludedAddress(addr)) { out.address = addr; out.notePos = cand.pos; out.via = "note-page"; return out; }
+  }
+
+  // No Note page we can read. The complaint body names the mortgaged property
+  // too ("commonly known as …", "the property located at …") — take that.
+  const fromBody = propertyAddressFromComplaintText(pages.map((p) => p.text).join("\n"));
+  if (fromBody) { out.address = fromBody; out.via = "complaint-body"; return out; }
+
+  // Nothing in the text — pick the pages to show the model: the Note page we
+  // spotted (if any), the 4-7 window, and, with no Note in sight, an early page
+  // carrying the complaint's own description of the property.
+  out.notePos = scored.length ? scored[0].pos : 0;
+  out.bestScore = scored.length ? scored[0].s : 0;
+  const want = out.notePos ? [out.notePos] : [];
+  for (let p = NOTE_FIRST_PAGE; p <= NOTE_LAST_PAGE; p++) if (!want.includes(p)) want.push(p);
+  if (!out.notePos && !want.includes(2)) want.push(2);
+  out.render = want.filter((pos) => pos >= 1 && pos <= pages.length)
+    .slice(0, MAX_COMPLAINT_PAGES).map((pos) => pages[pos - 1]);
+  if (!out.render.length) out.render = [pages[0]];
+  return out;
+}
+
 // Generic fallback: the first "<num> <street>, <city>, FL <zip>" in the text.
 function extractAnyFLAddress(text) {
   const T = (text || "").replace(/\r/g, "").replace(/\n/g, " ");
@@ -243,28 +462,50 @@ function isPdfBytesBuf(buf) {
   return h[0] === 37 && h[1] === 80 && h[2] === 68 && h[3] === 70; // %PDF
 }
 
-async function pdfToPageImages(buf, maxPages) {
+// `pageNums` renders exactly those pages (used to jump to a Complaint's Note
+// page); without it, the first `maxPages` pages.
+async function renderOnePage(doc, p) {
+  const page = await doc.getPage(p);
+  const base = page.getViewport({ scale: 1 });
+  const scale = Math.min(1.5, 1250 / base.width); // smaller = faster, still legible
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.ceil(viewport.width);
+  canvas.height = Math.ceil(viewport.height);
+  const ctx = canvas.getContext("2d");
+  // White backdrop: a scan rendered onto transparency turns black as JPEG.
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  // JPEG, not PNG — a full-page scan as PNG is several MB, and uploading a
+  // handful of those is what pushed the vision call past its timeout.
+  return canvas.toDataURL("image/jpeg", 0.82);
+}
+
+// Rasterizing is the slow half of pdf.js — a scanned page (JBIG2/CCITT) can take
+// many seconds on its own. Each page therefore gets its OWN deadline and the
+// loop keeps whatever it managed to render: one usable page beats losing all
+// four to a single slow one, which is what a deadline around the whole loop did.
+const PER_PAGE_RENDER_MS = 12000;
+
+async function pdfToPageImages(buf, maxPages, pageNums, totalMs) {
   const doc = await pdfjsLib.getDocument({ data: new Uint8Array(buf.slice(0)), isEvalSupported: false, useSystemFonts: false }).promise;
   const out = [];
-  const n = Math.min(doc.numPages, maxPages || 4);
-  for (let p = 1; p <= n; p++) {
-    const page = await doc.getPage(p);
-    const base = page.getViewport({ scale: 1 });
-    const scale = Math.min(1.5, 1250 / base.width); // smaller = faster, still legible
-    const viewport = page.getViewport({ scale });
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.ceil(viewport.width);
-    canvas.height = Math.ceil(viewport.height);
-    const ctx = canvas.getContext("2d");
-    // White backdrop: a scan rendered onto transparency turns black as JPEG.
-    ctx.fillStyle = "#fff";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    await page.render({ canvasContext: ctx, viewport }).promise;
-    // JPEG, not PNG — a full-page scan as PNG is several MB, and uploading a
-    // handful of those is what pushed the vision call past its timeout.
-    out.push(canvas.toDataURL("image/jpeg", 0.82));
+  const cap = maxPages || 4;
+  const list = (pageNums && pageNums.length)
+    ? pageNums.filter((p) => p >= 1 && p <= doc.numPages).slice(0, cap)
+    : Array.from({ length: Math.min(doc.numPages, cap) }, (_, i) => i + 1);
+  const stopAt = Date.now() + (totalMs || 40000);
+  const done = [];
+  let error = "";
+  for (const p of list) {
+    if (Date.now() > stopAt) { error = error || `render budget spent after ${done.length}/${list.length} page(s)`; break; }
+    try {
+      out.push(await withDeadline(renderOnePage(doc, p), PER_PAGE_RENDER_MS, `pdf.js render p${p}`));
+      done.push(p);
+    } catch (e) { error = error || String((e && e.message) || e); }
   }
-  return { images: out, numPages: doc.numPages };
+  return { images: out, numPages: doc.numPages, pages: done, requested: list, error };
 }
 
 // --------------------------- send to model ----------------------------------
@@ -360,10 +601,14 @@ function tiffToPngDataUrls(buf) {
 // A summons names the served party on page 1; later pages are exhibits. Cap what
 // we upload so one fat document can't blow the time budget.
 const MAX_MODEL_PAGES = 4;
+// A complaint gets one more: the Note pages, plus an early page carrying the
+// complaint's own description of the property when no Note page was identified.
+const MAX_COMPLAINT_PAGES = 5;
 
-async function extractFromPages(pages, defendant) {
+async function extractFromPages(pages, defendant, mode) {
   const providers = await getProviders();
   if (!providers.length) return { address: "", error: "no AI key set — paste your OpenAI/Gemini key on the page" };
+  const isComplaint = mode === "complaint";
 
   offStage("decoding downloaded pages");
   const originals = []; // the downloaded bytes, as they came off the wire
@@ -372,52 +617,141 @@ async function extractFromPages(pages, defendant) {
     originals.push({ buf: b64ToBuf(p.b64), mime: p.mime || "" });
   }
 
+  const hasPdf = originals.some((o) => isPdfBytesBuf(o.buf) || /pdf/i.test(o.mime || ""));
+  const hasOpenAI = providers.some((x) => x.provider === "openai");
+  // Every path that fails contributes its reason; the caller gets all of them,
+  // not just whichever failed first. (A pdf.js timeout used to mask the real
+  // reason the fallback behind it didn't produce an answer either.)
+  const errs = [];
+  const addErr = (e) => { const s = (e || "").trim(); if (s && !errs.includes(s)) errs.push(s); };
+  const allErrs = () => errs.join(" | ");
+
+  // A Complaint is read locally first: find the Note page by its own page text,
+  // and the property address is usually right there in the text layer, which
+  // answers the whole question for free. Uploading a 60-page complaint to the
+  // OCR endpoint and hoping the model finds the right page is the slower, lossier
+  // way round. Falls through to the model with only the Note pages rendered.
+  let note = null;
+  if (isComplaint && hasPdf) {
+    offStage("complaint: reading every page, looking for the Note");
+    note = await noteFromComplaint(originals);
+    if (note.address) {
+      offStage("done");
+      return { address: note.address, info: { via: note.via || "note-text", page: note.notePos, numPages: note.numPages } };
+    }
+    if (note.error) addErr(note.error);
+    // The shape of the document explains most "NOT FOUND" answers: a 1-page
+    // download has no Note in it at all, and 0 text chars means it is a scan.
+    addErr(`complaint scan: ${note.numPages || "?"} page(s), ${note.textChars || 0} text chars, best NOTE-page score ${note.bestScore || 0}${note.notePos ? ` (p${note.notePos})` : ", no NOTE page in the text"}`);
+  }
+
   // When we already hold a real PDF, upload it to OpenAI and let it OCR the file
   // directly. pdf.js rasterizing is both the slow path and the one that can wedge
   // the offscreen document (its worker), so it is no longer on the happy path.
-  const hasPdf = originals.some((o) => isPdfBytesBuf(o.buf) || /pdf/i.test(o.mime || ""));
-  const hasOpenAI = providers.some((x) => x.provider === "openai");
-  let firstErr = "";
-  if (hasPdf && hasOpenAI) {
+  // For a Complaint this normally comes AFTER the local Note-page scan, because
+  // that scan is what points at the right page — but when pdf.js is down there is
+  // no scan and no local render to wait for, so it becomes the first move.
+  // With the complaint arriving as one PDF per page, uploading "the first few
+  // files" would upload pages 1-3 and never reach the Note. Upload the pages the
+  // scan selected instead (for a single multi-page PDF this is that same file).
+  const ocrItems = (isComplaint && note && note.render && note.render.length)
+    ? Array.from(new Set(note.render.map((s) => s.idx))).map((i) => originals[i]).filter(Boolean)
+    : originals;
+  const ocrCap = isComplaint ? MAX_COMPLAINT_PAGES : MAX_OCR_FILES;
+
+  const ocrFirst = hasPdf && hasOpenAI && (!isComplaint || pdfjsDown());
+  if (ocrFirst) {
     offStage("openai file OCR: uploading the PDF");
-    const ocr = await openaiFileOcr(originals, defendant);
+    const ocr = await openaiFileOcr(ocrItems, defendant, mode, ocrCap);
     if (ocr.address) return ocr;
-    firstErr = ocr.error || "";
+    addErr(ocr.error);
   }
+
+  const prompt = buildPrompt(defendant, mode);
+  const snip = (s) => (s || "").replace(/\s+/g, " ").trim().slice(0, 140);
 
   offStage("rendering pages locally");
   const images = [];
-  for (const p of pages || []) {
-    if (!p || !p.b64) continue;
-    const buf = b64ToBuf(p.b64);
-    if (isPdfBytesBuf(buf)) {
-      // Guarded: a stuck pdf.js worker must not take the whole budget with it.
+  // Leave room for the OCR fallback behind this; the outer deadline is only a
+  // backstop for getDocument() itself hanging (pdf.js genuinely down).
+  const renderBudget = () => Math.max(12000, Math.min(40000, remainingMs() - 60000));
+
+  if (note && note.render && note.render.length) {
+    // The Note scan already chose which pages matter, and those pages can live in
+    // different originals (the viewer hands back one PDF per page). Render each
+    // original once, asking only for the pages selected from it.
+    const byOriginal = new Map();
+    for (const sel of note.render) {
+      if (!byOriginal.has(sel.idx)) byOriginal.set(sel.idx, []);
+      byOriginal.get(sel.idx).push(sel.page);
+    }
+    for (const [idx, pageNums] of byOriginal) {
+      const o = originals[idx];
+      if (!o) continue;
+      if (!isPdfBytesBuf(o.buf) && !/pdf/i.test(o.mime || "")) {
+        const mime = /(png|jpe?g|webp|gif)/i.test(o.mime || "") ? o.mime : "image/png";
+        images.push("data:" + mime + ";base64," + bufferToBase64(o.buf));
+        continue;
+      }
       try {
-        const r = await withDeadline(pdfToPageImages(buf, MAX_MODEL_PAGES), 30000, "pdf.js render");
+        const budget = renderBudget();
+        const r = await pdfjsRun(() => pdfToPageImages(o.buf, MAX_COMPLAINT_PAGES, pageNums, budget), budget + 20000, "pdf.js render");
         images.push(...r.images);
-      } catch (e) { firstErr = firstErr || String(e.message || e); }
-    } else if (/tiff?/i.test(p.mime || "") || isTiffBuf(buf)) {
-      const us = tiffToPngDataUrls(buf);
-      if (us.length) images.push(...us);
-    } else {
-      const mime = /(png|jpe?g|webp|gif)/i.test(p.mime || "") ? p.mime : "image/png";
-      images.push("data:" + mime + ";base64," + p.b64);
+        if (r.error) addErr(`rendered ${r.images.length}/${(r.requested || []).length} page(s): ${r.error}`);
+      } catch (e) { addErr(String((e && e.message) || e)); }
+    }
+  } else {
+    for (const p of pages || []) {
+      if (!p || !p.b64) continue;
+      const buf = b64ToBuf(p.b64);
+      if (isPdfBytesBuf(buf)) {
+        // Guarded: a stuck pdf.js worker must not take the whole budget with it.
+        try {
+          const budget = renderBudget();
+          const r = await pdfjsRun(() => pdfToPageImages(buf, MAX_MODEL_PAGES, null, budget), budget + 20000, "pdf.js render");
+          images.push(...r.images);
+          if (r.error) addErr(`rendered ${r.images.length}/${(r.requested || []).length} page(s): ${r.error}`);
+        } catch (e) { addErr(String((e && e.message) || e)); }
+      } else if (/tiff?/i.test(p.mime || "") || isTiffBuf(buf)) {
+        const us = tiffToPngDataUrls(buf);
+        if (us.length) images.push(...us);
+      } else {
+        const mime = /(png|jpe?g|webp|gif)/i.test(p.mime || "") ? p.mime : "image/png";
+        images.push("data:" + mime + ";base64," + p.b64);
+      }
+      if (images.length >= MAX_MODEL_PAGES) break;
     }
   }
   if (!images.length) {
-    if (!(hasPdf && hasOpenAI)) {
+    if (!ocrFirst) {
       // Nothing decoded locally — hand the raw downloaded file to OpenAI's OCR.
-      const ocr = await openaiFileOcr(originals, defendant);
+      const ocr = await openaiFileOcr(ocrItems, defendant, mode, ocrCap);
       if (ocr.address) return ocr;
-      firstErr = firstErr || ocr.error || "";
+      addErr(ocr.error);
+    }
+    // Gemini reads a PDF file natively (all pages, with its own OCR), so a
+    // pdf.js that won't start does not have to end the read for a Gemini key.
+    const gem = providers.find((x) => x.provider === "gemini");
+    const pdf = originals.find((o) => isPdfBytesBuf(o.buf) || /pdf/i.test(o.mime || ""));
+    if (gem && pdf) {
+      offStage("gemini: reading the PDF file directly");
+      try {
+        const raw = await geminiInline(gem.key, bufferToBase64(pdf.buf), "application/pdf", self.GEMINI_MODEL || "gemini-2.5-flash", prompt);
+        const addr = cleanAddress(raw);
+        if (addr) return { address: addr, info: { via: "gemini-pdf" } };
+        addErr(isRefusal(raw) ? "gemini refused this public record (safety filter)" : `gemini found no address (model said: "${snip(raw)}")`);
+      } catch (e) { addErr("gemini: " + String((e && e.message) || e)); }
     }
     offStage("done");
-    return { address: "", error: "no readable document pages (decoded 0 images); " + firstErr };
+    return { address: "", error: "no readable document pages (decoded 0 images); " + allErrs() };
   }
 
-  const prompt = buildPrompt(defendant);
-  const snip = (s) => (s || "").replace(/\s+/g, " ").trim().slice(0, 140);
-  const send = images.slice(0, MAX_MODEL_PAGES);
+  // A complaint captured as one IMAGE per page (no PDF to page-select from, so
+  // the Note scan never ran): window to the 4th-7th page, where the Note sits.
+  let send = images.slice(0, isComplaint ? MAX_COMPLAINT_PAGES : MAX_MODEL_PAGES);
+  if (isComplaint && !note && images.length >= NOTE_FIRST_PAGE + 1) {
+    send = images.slice(NOTE_FIRST_PAGE - 1, NOTE_LAST_PAGE);
+  }
   offStage(`model: reading ${send.length} rendered page(s)`);
   let lastErr = "";
   for (const { provider, key } of providers) {
@@ -432,16 +766,17 @@ async function extractFromPages(pages, defendant) {
         : `${provider} found no address (model said: "${snip(raw)}")`;
     } catch (e) { lastErr = `${provider}: ${String(e.message || e)}`; }
   }
+  addErr(lastErr);
   // Still nothing from the locally-rendered images — upload the file itself and
   // let OpenAI OCR it server-side (skipped if that already ran first for a PDF).
-  if (!(hasPdf && hasOpenAI)) {
+  if (!ocrFirst) {
     offStage("openai file OCR: uploading the rendered pages");
-    const ocr = await openaiFileOcr(originals, defendant);
+    const ocr = await openaiFileOcr(ocrItems, defendant, mode, ocrCap);
     if (ocr.address) return ocr;
-    firstErr = firstErr || ocr.error || "";
+    addErr(ocr.error);
   }
   offStage("done");
-  return { address: "", error: `${lastErr} [${images.length} page(s)] | ${firstErr}` };
+  return { address: "", error: `${lastErr} [${images.length} page(s)] | ${allErrs()}` };
 }
 
 // --------------------------- OpenAI file OCR (last resort) -------------------
@@ -462,20 +797,21 @@ function dataUrlToBlob(dataUrl) {
 
 // OpenAI accepts PDF/PNG/JPEG/WEBP/GIF. Anything else (TIFF above all) is
 // converted to PNG pages before upload.
-function uploadablesFromBuffer(buf, mime) {
+function uploadablesFromBuffer(buf, mime, stem) {
   const out = [];
+  const name = stem || "summons"; // the model sees the filename — call it what it is
   if (isPdfBytesBuf(buf) || /pdf/i.test(mime || "")) {
-    out.push({ blob: new Blob([buf], { type: "application/pdf" }), name: "summons.pdf", image: false });
+    out.push({ blob: new Blob([buf], { type: "application/pdf" }), name: name + ".pdf", image: false });
     return out;
   }
   if (/tiff?/i.test(mime || "") || isTiffBuf(buf)) {
     const urls = tiffToPngDataUrls(buf);
-    urls.slice(0, 8).forEach((u, i) => out.push({ blob: dataUrlToBlob(u), name: `summons-p${i + 1}.png`, image: true }));
+    urls.slice(0, 8).forEach((u, i) => out.push({ blob: dataUrlToBlob(u), name: `${name}-p${i + 1}.png`, image: true }));
     return out;
   }
   const m = /(png|jpe?g|webp|gif)/i.test(mime || "") ? mime : "image/png";
   const ext = (m.split("/")[1] || "png").replace("jpeg", "jpg");
-  out.push({ blob: new Blob([buf], { type: m }), name: "summons." + ext, image: true });
+  out.push({ blob: new Blob([buf], { type: m }), name: name + "." + ext, image: true });
   return out;
 }
 
@@ -539,32 +875,33 @@ const MAX_OCR_FILES = 3;
 
 // items: [{ buf, mime }] — the downloaded document (one entry per captured page
 // or one entry for the whole PDF). Returns { address, error }.
-async function openaiFileOcr(items, defendant) {
+async function openaiFileOcr(items, defendant, mode, maxFiles) {
   const providers = await getProviders();
   const p = providers.find((x) => x.provider === "openai");
   if (!p) return { address: "", error: "OpenAI file OCR needs an OpenAI API key" };
   const deadline = Date.now() + Math.min(OCR_BUDGET_MS, Math.max(0, remainingMs() - 2000));
   if (deadline - Date.now() < 15000) return { address: "", error: "OpenAI file OCR: not enough time left in the budget" };
 
+  const cap = maxFiles || MAX_OCR_FILES;
   const uploadables = [];
   for (const it of items || []) {
     if (!it || !it.buf || !it.buf.byteLength) continue;
-    try { uploadables.push(...uploadablesFromBuffer(it.buf, it.mime)); } catch (_) {}
-    if (uploadables.length >= MAX_OCR_FILES) break;
+    try { uploadables.push(...uploadablesFromBuffer(it.buf, it.mime, mode === "complaint" ? "complaint" : "summons")); } catch (_) {}
+    if (uploadables.length >= cap) break;
   }
   if (!uploadables.length) return { address: "", error: "OpenAI file OCR: nothing uploadable" };
 
   const model = self.OPENAI_OCR_MODEL || self.OPENAI_MODEL || "gpt-4o";
   const files = [];
   try {
-    for (const u of uploadables.slice(0, MAX_OCR_FILES)) {
+    for (const u of uploadables.slice(0, cap)) {
       if (files.length && Date.now() > deadline - 45000) break; // keep time to ask
       offStage(`openai file OCR: uploading ${u.name} (${Math.round(u.blob.size / 1024)}kB)`);
       const id = await openaiUploadFile(p.key, u.blob, u.name, u.image ? "vision" : "user_data");
       files.push({ id, image: u.image });
     }
     if (!files.length) return { address: "", error: "OpenAI file OCR: upload ran out of time" };
-    const prompt = buildPrompt(defendant);
+    const prompt = buildPrompt(defendant, mode);
     offStage(`openai file OCR: asking ${model} about ${files.length} file(s)`);
     let raw = await openaiAskFiles(p.key, files, model, prompt);
     let addr = cleanAddress(raw);
@@ -644,11 +981,11 @@ async function geminiInline(key, base64, mime, model, promptText) {
   return parts.map((p) => p.text || "").join("");
 }
 
-async function askModelForAddress(buf, mime, defendant) {
+async function askModelForAddress(buf, mime, defendant, mode) {
   const providers = await getProviders();
   if (!providers.length) throw new Error("no AI key set — paste your OpenAI or Gemini key on the page");
 
-  const prompt = buildPrompt(defendant);
+  const prompt = buildPrompt(defendant, mode);
   const isPdf = /pdf/.test(mime || "") || isPdfBytesBuf(buf);
   const docMime = isPdf ? "application/pdf" : (/(png|jpe?g|webp|gif)/i.test(mime || "") ? mime : "image/png");
   const base64 = bufferToBase64(buf); // for the Gemini direct path
@@ -663,7 +1000,11 @@ async function askModelForAddress(buf, mime, defendant) {
       return { addr, raw };
     }
     if (!images) {
-      try { images = (await pdfToPageImages(buf, 6)).images; }
+      // For a Complaint, render the pages the Note lives on rather than the front matter.
+      const want = mode === "complaint"
+        ? Array.from({ length: NOTE_LAST_PAGE - NOTE_FIRST_PAGE + 1 }, (_, i) => NOTE_FIRST_PAGE + i)
+        : null;
+      try { images = (await pdfjsRun(() => pdfToPageImages(buf, 6, want), PDF_RENDER_MS, "pdf.js render")).images; }
       catch (_) { images = ["data:" + docMime + ";base64," + base64]; }
     }
     raw = await openaiImages(key, images, self.OPENAI_MODEL || "gpt-4o-mini", promptText);
@@ -696,10 +1037,10 @@ async function askModelForAddress(buf, mime, defendant) {
   throw new Error(lastErr || "no address found");
 }
 
-async function askModelForAddressText(text, defendant) {
+async function askModelForAddressText(text, defendant, mode) {
   const providers = await getProviders();
   if (!providers.length) throw new Error("no AI key configured");
-  const prompt = buildPrompt(defendant);
+  const prompt = buildPrompt(defendant, mode);
   for (const { provider, key } of providers) {
     try {
       const raw = provider === "gemini" ? await geminiText(key, text, prompt) : await openaiText(key, text, prompt);
@@ -744,29 +1085,40 @@ function addressFromPdfText(text, defendant) {
 
 // Get the address from document bytes we already have (PDF or image). Used when
 // the document had to be captured from a viewer tab rather than fetched.
-async function extractFromBuffer(buf, mime, defendant) {
+async function extractFromBuffer(buf, mime, defendant, mode) {
   const isPdfBytes = isPdfBytesBuf(buf);
   const { provider, key } = await getAIConfig();
   const hasKey = !!(key && !key.startsWith("PASTE_"));
   const info = { mime, bytes: buf.byteLength, isPdf: isPdfBytes, provider, hasKey };
 
+  // A Complaint answers itself from its own text layer when it has one: find the
+  // Note page, read the address printed above "[Property Address]".
+  if (mode === "complaint" && (isPdfBytes || /pdf/.test(mime || ""))) {
+    const r = await noteFromComplaint([{ buf, mime }]);
+    if (r.address) return { address: r.address, info: { ...info, via: r.via || "note-text", page: r.notePos } };
+    info.notePage = r.notePos;
+  }
+
   let localText = "";
   if (/pdf/.test(mime || "") || isPdfBytes) {
-    try { localText = await pdfBufferToText(buf); } catch (_) { /* scanned */ }
+    try { localText = await pdfjsRun(() => pdfBufferToText(buf), PDF_TEXT_MS, "pdf.js text"); }
+    catch (_) { /* scanned, or pdf.js is down — the model paths still apply */ }
   }
   // With a key, ask the model first (most accurate for matching the defendant).
   if (hasKey) {
     try {
-      const a = await askModelForAddress(buf, mime || "application/pdf", defendant);
+      const a = await askModelForAddress(buf, mime || "application/pdf", defendant, mode);
       if (a) return { address: a, info: { ...info, via: "model" } };
     } catch (e) { info.modelError = String(e.message || e); }
   }
   // Local text fallback.
-  const local = addressFromPdfText(localText, defendant) || extractAnyFLAddress(localText);
+  const local = mode === "complaint"
+    ? propertyAddressFromText(localText) || propertyAddressFromComplaintText(localText) || extractAnyFLAddress(localText)
+    : addressFromPdfText(localText, defendant) || extractAnyFLAddress(localText);
   if (local) return { address: local, info: { ...info, via: "pdf-text" } };
   if (!hasKey) return { address: "", error: "no AI key set — paste your OpenAI/Gemini key on the page", info };
   // Last resort: upload the file to OpenAI and let it OCR the document.
-  const ocr = await openaiFileOcr([{ buf, mime }], defendant);
+  const ocr = await openaiFileOcr([{ buf, mime }], defendant, mode);
   if (ocr.address) return { address: ocr.address, info: { ...info, ...ocr.info } };
   const diag = ` [doc ${info.mime || "?"}, ${info.bytes || 0}b, text ${(localText || "").length} chars]`;
   return { address: "", error: (info.modelError || `${provider} read the document but found no address`) + diag + " | " + (ocr.error || ""), info };
@@ -774,7 +1126,7 @@ async function extractFromBuffer(buf, mime, defendant) {
 
 // --------------------------- entry point ------------------------------------
 // Returns { address, error, info }. address "" with an error string explains why.
-async function extractAddress(url, defendant, depth = 0) {
+async function extractAddress(url, defendant, mode, depth = 0) {
   const res = await fetch(url, { credentials: "include" });
   if (!res.ok) {
     const hint = res.status === 401 || res.status === 403 ? " (login required?)" : "";
@@ -795,7 +1147,7 @@ async function extractAddress(url, defendant, depth = 0) {
     if (hit && !isExcludedAddress(hit)) return { address: hit, info };
     if (depth < 1) {
       const docUrl = findEmbeddedDocUrl(html, url);
-      if (docUrl && docUrl !== url) return await extractAddress(docUrl, defendant, depth + 1);
+      if (docUrl && docUrl !== url) return await extractAddress(docUrl, defendant, mode, depth + 1);
     }
     const isShell = /app-root|ng-version|<app-/i.test(html) || visible.replace(/\s+/g, "").length < 200;
     if (isShell) {
@@ -806,28 +1158,38 @@ async function extractAddress(url, defendant, depth = 0) {
       return { address: "", error: `download was an HTML page${looksLikeLogin ? " (login required?)" : ""}; set an AI key to read it`, info };
     }
     try {
-      const a = await askModelForAddressText(visible, defendant);
+      const a = await askModelForAddressText(visible, defendant, mode);
       if (a && !isRefusal(a)) return { address: a, info };
       return { address: "", error: `download was an HTML page${looksLikeLogin ? " (login required?)" : ""}; capturing document from a tab`, info };
     } catch (e) { return { address: "", error: String(e.message || e), info }; }
   }
 
   // ---- PDF / image: model first (most accurate), then local text -----------
+  // Except for a Complaint, where the Note page's own text layer is both cheaper
+  // and more reliable than asking a model to find the right page.
+  if (mode === "complaint" && (isPdfBytes || /pdf/.test(mime))) {
+    const r = await noteFromComplaint([{ buf, mime }]);
+    if (r.address) return { address: r.address, info: { ...info, via: r.via || "note-text", page: r.notePos } };
+    info.notePage = r.notePos;
+  }
   let localText = "";
   if (/pdf/.test(mime) || isPdfBytes) {
-    try { localText = await pdfBufferToText(buf); } catch (_) { /* scanned */ }
+    try { localText = await pdfjsRun(() => pdfBufferToText(buf), PDF_TEXT_MS, "pdf.js text"); }
+    catch (_) { /* scanned, or pdf.js is down — the model paths still apply */ }
   }
   if (hasKey) {
     try {
-      const a = await askModelForAddress(buf, mime, defendant);
+      const a = await askModelForAddress(buf, mime, defendant, mode);
       if (a) return { address: a, info: { ...info, via: "model" } };
     } catch (e) { info.modelError = String(e.message || e); }
   }
-  const local = addressFromPdfText(localText, defendant) || extractAnyFLAddress(localText);
+  const local = mode === "complaint"
+    ? propertyAddressFromText(localText) || propertyAddressFromComplaintText(localText) || extractAnyFLAddress(localText)
+    : addressFromPdfText(localText, defendant) || extractAnyFLAddress(localText);
   if (local) return { address: local, info: { ...info, via: "pdf-text" } };
   if (!hasKey) return { address: "", error: "no AI key set — paste your OpenAI/Gemini key on the page", info };
   // Last resort: upload the downloaded file to OpenAI and let it OCR the document.
-  const ocr = await openaiFileOcr([{ buf, mime }], defendant);
+  const ocr = await openaiFileOcr([{ buf, mime }], defendant, mode);
   if (ocr.address) return { address: ocr.address, info: { ...info, ...ocr.info } };
   const diag = ` [doc ${info.mime || "?"}, ${info.bytes || 0}b, text ${(localText || "").length} chars]`;
   return { address: "", error: (info.modelError || `${provider} read the document but found no address`) + diag + " | " + (ocr.error || ""), info };
@@ -866,7 +1228,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   DEADLINE = Date.now() + (msg.budgetMs || 150000); // caller's wall-clock budget
   if (msg.type === "EXTRACT_ADDRESS") {
     (async () => {
-      try { sendResponse(await extractAddress(msg.url, msg.defendant)); }
+      try { sendResponse(await extractAddress(msg.url, msg.defendant, msg.mode)); }
       catch (e) { sendResponse({ address: "", error: String((e && e.message) || e) }); }
     })();
     return true;
@@ -877,14 +1239,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === "EXTRACT_ADDRESS_PAGES") {
     (async () => {
-      try { sendResponse(await extractFromPages(msg.pages, msg.defendant)); }
+      try { sendResponse(await extractFromPages(msg.pages, msg.defendant, msg.mode)); }
       catch (e) { sendResponse({ address: "", error: String((e && e.message) || e) }); }
     })();
     return true;
   }
   if (msg.type === "EXTRACT_ADDRESS_BYTES") {
     (async () => {
-      try { sendResponse(await extractFromBuffer(b64ToBuf(msg.b64), msg.mime || "application/pdf", msg.defendant)); }
+      try { sendResponse(await extractFromBuffer(b64ToBuf(msg.b64), msg.mime || "application/pdf", msg.defendant, msg.mode)); }
       catch (e) { sendResponse({ address: "", error: String((e && e.message) || e) }); }
     })();
     return true;

@@ -178,18 +178,21 @@ async function loadAiConfig() {
   catch (_) { return {}; }
 }
 
-function askOffscreenForAddress(url, defendant, aiConfig) {
+// `mode` picks what the reader is looking for: "" (default) is an eSummons, so
+// the answer is the served defendant's mailing address; "complaint" is the
+// Complaint, where the answer is the property address on its Note page.
+function askOffscreenForAddress(url, defendant, aiConfig, mode) {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ target: "offscreen", type: "EXTRACT_ADDRESS", url, defendant, aiConfig }, (resp) => {
+    chrome.runtime.sendMessage({ target: "offscreen", type: "EXTRACT_ADDRESS", url, defendant, aiConfig, mode }, (resp) => {
       if (chrome.runtime.lastError) { resolve({ address: "", error: chrome.runtime.lastError.message }); return; }
       resolve({ address: (resp && resp.address) || "", error: (resp && resp.error) || "" });
     });
   });
 }
 
-function askOffscreenForAddressBytes(b64, mime, defendant, aiConfig) {
+function askOffscreenForAddressBytes(b64, mime, defendant, aiConfig, mode) {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ target: "offscreen", type: "EXTRACT_ADDRESS_BYTES", b64, mime, defendant, aiConfig }, (resp) => {
+    chrome.runtime.sendMessage({ target: "offscreen", type: "EXTRACT_ADDRESS_BYTES", b64, mime, defendant, aiConfig, mode }, (resp) => {
       if (chrome.runtime.lastError) { resolve({ address: "", error: chrome.runtime.lastError.message }); return; }
       resolve({ address: (resp && resp.address) || "", error: (resp && resp.error) || "" });
     });
@@ -275,9 +278,9 @@ async function lastOffscreenStage() {
   } catch (_) { return "(offscreen stage unreadable)"; }
 }
 
-function askOffscreenPagesOnce(pages, defendant, aiConfig) {
+function askOffscreenPagesOnce(pages, defendant, aiConfig, mode) {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ target: "offscreen", type: "EXTRACT_ADDRESS_PAGES", pages, defendant, aiConfig, budgetMs: OFFSCREEN_BUDGET_MS }, (resp) => {
+    chrome.runtime.sendMessage({ target: "offscreen", type: "EXTRACT_ADDRESS_PAGES", pages, defendant, aiConfig, mode, budgetMs: OFFSCREEN_BUDGET_MS }, (resp) => {
       if (chrome.runtime.lastError) { resolve({ address: "", error: chrome.runtime.lastError.message }); return; }
       resolve({ address: (resp && resp.address) || "", error: (resp && resp.error) || "" });
     });
@@ -288,9 +291,9 @@ function askOffscreenPagesOnce(pages, defendant, aiConfig) {
 // pressure from big page images), which surfaces as "the message channel closed
 // before a response was received". Recreate it and retry once with fewer, and if
 // that still fails, fall back to the single biggest page.
-async function askOffscreenPages(pages, defendant, aiConfig) {
+async function askOffscreenPages(pages, defendant, aiConfig, mode) {
   await ensureOffscreen();
-  let out = await withTimeout(askOffscreenPagesOnce(pages, defendant, aiConfig), OFFSCREEN_BUDGET_MS + 15000,
+  let out = await withTimeout(askOffscreenPagesOnce(pages, defendant, aiConfig, mode), OFFSCREEN_BUDGET_MS + 15000,
     () => `the offscreen reader did not answer within ${Math.round(OFFSCREEN_BUDGET_MS / 1000)}s`).catch((e) => ({ address: "", error: String(e.message || e) }));
   if (!out.address && /did not answer/.test(out.error || "")) out.error += " " + (await lastOffscreenStage());
   if (out.address || !/message channel closed|Receiving end does not exist/i.test(out.error || "")) return out;
@@ -300,7 +303,7 @@ async function askOffscreenPages(pages, defendant, aiConfig) {
     if (!attempt.length) break;
     try { await chrome.offscreen.closeDocument(); } catch (_) {}
     await ensureOffscreen();
-    out = await askOffscreenPagesOnce(attempt, defendant, aiConfig);
+    out = await askOffscreenPagesOnce(attempt, defendant, aiConfig, mode);
     if (out.address) return out;
     if (!/message channel closed|Receiving end does not exist/i.test(out.error || "")) return out;
   }
@@ -560,7 +563,9 @@ async function getDocFromViewer(action, viewer) {
     // Download that file from inside the tab first — a real PDF beats pixels.
     try {
       docStage("viewer: downloading the document file");
-      const dl = await sendToContent(tab.id, { type: "CAPTURE_VIEWER_DOC", timeout: 12000 });
+      // Enough time to walk every page: the viewer serves one page per request,
+      // and a complaint's Note sits several pages in.
+      const dl = await sendToContent(tab.id, { type: "CAPTURE_VIEWER_DOC", timeout: 45000 }, 70000);
       diag.dl = dl && dl.diag;
       if (dl && dl.docs && dl.docs.length) {
         diag.via = "viewer-download";
@@ -605,8 +610,10 @@ async function getDocFromViewer(action, viewer) {
   finally { chrome.runtime.onMessage.removeListener(onMsg); try { await chrome.tabs.remove(tab.id); } catch (_) {} }
 }
 
-// Resolve an eSummons document to the defendant's address (single token use).
-async function getDocAddress(caseTabId, ref, defendant, aiConfig) {
+// Resolve a document to an address (single token use). `mode` is "" for an
+// eSummons (the served defendant's address) or "complaint" (the property
+// address on the Note filed with the Complaint).
+async function getDocAddress(caseTabId, ref, defendant, aiConfig, mode) {
   const diag = {};
   if (ref && ref.viewer) {
     try {
@@ -616,7 +623,7 @@ async function getDocAddress(caseTabId, ref, defendant, aiConfig) {
       diag.cap = r.diag;
       if (r.pages && r.pages.length) {
         docStage(`model: reading ${r.pages.length} page(s) [${r.diag && r.diag.via || "capture"}]`);
-        const out = await askOffscreenPages(r.pages, defendant, aiConfig);
+        const out = await askOffscreenPages(r.pages, defendant, aiConfig, mode);
         if (out.address) return { address: out.address, url: ref.action, error: "" };
         diag.model = out.error;
       } else { diag.note = "viewer rendered but no page images captured"; }
@@ -627,7 +634,7 @@ async function getDocAddress(caseTabId, ref, defendant, aiConfig) {
       const pages = await pagesFromResp(caseTabId, resp, ref.url);
       if (pages.length) {
         docStage(`model: reading ${pages.length} fetched page(s)`);
-        const out = await askOffscreenPages(pages, defendant, aiConfig);
+        const out = await askOffscreenPages(pages, defendant, aiConfig, mode);
         if (out.address) return { address: out.address, url: ref.url, error: "" };
         diag.model = out.error;
       } else { diag.fetch = (resp && (resp.mime || resp.error)) || "no pages"; }
@@ -645,12 +652,12 @@ async function getDocAddress(caseTabId, ref, defendant, aiConfig) {
       if (!b64) { b64 = await getPdfBytesViaTab(ref.url); mime = "application/pdf"; }
       if (b64) {
         docStage("openai file OCR: uploading the downloaded file");
-        const out = await askOffscreenForAddressBytes(b64, mime, defendant, aiConfig);
+        const out = await askOffscreenForAddressBytes(b64, mime, defendant, aiConfig, mode);
         if (out.address) return { address: out.address, url: ref.url, error: "" };
         diag.ocr = out.error;
       } else {
         // Let the offscreen document download it itself (session cookies included).
-        const out = await askOffscreenForAddress(ref.url, defendant, aiConfig);
+        const out = await askOffscreenForAddress(ref.url, defendant, aiConfig, mode);
         if (out.address) return { address: out.address, url: ref.url, error: "" };
         diag.ocr = out.error;
       }
@@ -1090,6 +1097,7 @@ async function processCaseOnTab(caseTabId, row, label, aiConfig, hasKey, rows) {
 
   await setStatus(`${label} ${row.caseNumber} — reading eSummons for the address…`, "info");
   const addresses = [];
+  const who = defendants[0] || styleDefendant(row.style) || ""; // whose address we want
   let lastError = "";
   let triedRef = false; // did we ever have a usable doc token? (single-use)
   const docs = info.docs || defendants.map((d) => ({ defendant: d, action: "", viewer: "" }));
@@ -1137,6 +1145,35 @@ async function processCaseOnTab(caseTabId, row, label, aiConfig, hasKey, rows) {
     }
   }
 
+  // Still nothing — the case has no eSummons (or none we could read). Fall back
+  // to the Complaint: the promissory Note filed with it prints the property
+  // address, which is what we would have gotten off the summons anyway.
+  let sourceNote = "";
+  if (!addresses.length) {
+    let refs = (info.complaints || []).slice();
+    if (!refs.length) {
+      try { refs = (await sendToContent(caseTabId, { type: "COMPLAINT_DOCS" })).refs || []; } catch (_) {}
+    }
+    if (!refs.length) {
+      lastError = lastError || "no eSummons and no Complaint document on the docket";
+    }
+    for (const ref of refs.slice(0, 2)) {
+      ckCancel();
+      await setStatus(`${label} ${row.caseNumber} — no eSummons; reading the Complaint for the Note page…`, "info");
+      if (!row.docUrl) row.docUrl = ref.action || ref.url;
+      let out;
+      try { out = await withTimeout(getDocAddress(caseTabId, ref, who, aiConfig, "complaint"), DOC_READ_TIMEOUT_MS, () => `reading the Complaint timed out [v${BUILD}] (stage: ${DOC_STAGE})`); }
+      catch (e) { out = { address: "", error: String(e.message || e) }; }
+      if (out.address) {
+        addresses.push(out.address);
+        row.docUrl = out.url || ref.action || ref.url;
+        sourceNote = "from the Complaint (Note page)";
+        break;
+      }
+      lastError = out.error ? `complaint: ${out.error}` : lastError;
+    }
+  }
+
   const unique = dedupeAddresses(addresses);
   let kept = unique, zNotes = "";
   if (self.ZILLOW_CHECK && unique.length) {
@@ -1145,7 +1182,7 @@ async function processCaseOnTab(caseTabId, row, label, aiConfig, hasKey, rows) {
     catch (e) { if (String(e.message || e) === "__CANCELLED__") throw e; zNotes = "Zillow check failed: " + String(e.message || e); }
   }
   row.address = kept.join("; ");
-  row.addressNote = zNotes;
+  row.addressNote = [sourceNote, zNotes].filter(Boolean).join(" | ");
   if (!row.address && lastError) row.addressError = lastError;
   else if (!row.address && zNotes) row.addressError = zNotes;
   await setResults(rows, true);
