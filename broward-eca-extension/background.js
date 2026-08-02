@@ -728,10 +728,23 @@ function addressKey(a) {
     .trim();
 }
 
+// A parcel's LEGAL DESCRIPTION ("Lot 5, Block J of Cypress Run, according to the
+// Plat thereof, as recorded in Plat Book 93, Page 16, of the public records of
+// Broward County, Florida") is not a mailing address — it can't be served or
+// mapped. The reader rejects it too, but this is the last gate every address
+// passes through no matter which path produced it, so it is enforced here as
+// well: a wrong address in the sheet is worse than a blank one.
+function isLegalDescriptionAddr(s) {
+  const t = (s || "").trim();
+  if (/^\s*(lot|block|parcel|tract)\b/i.test(t)) return true;
+  return /\bplat\s+book\b|\baccording\s+to\s+the\s+(plat|map)\b|\bpublic\s+records\s+of\b|\bplat\s+thereof\b|\bsection\s+\d+\s*,\s*township\b|\blot\s+\d+\s*,\s*block\b/i.test(t);
+}
+
 function dedupeAddresses(list) {
   const seen = new Set();
   const out = [];
   for (const a of list || []) {
+    if (isLegalDescriptionAddr(a)) continue;
     const k = addressKey(a);
     if (!k || seen.has(k)) continue;
     seen.add(k);
@@ -1150,31 +1163,60 @@ async function processCaseOnTab(caseTabId, row, label, aiConfig, hasKey, rows) {
   // address, which is what we would have gotten off the summons anyway.
   let sourceNote = "";
   if (!addresses.length) {
-    let refs = (info.complaints || []).slice();
-    if (!refs.length) {
-      try { refs = (await sendToContent(caseTabId, { type: "COMPLAINT_DOCS" })).refs || []; } catch (_) {}
-    }
-    if (!refs.length) {
-      lastError = lastError || "no eSummons and no Complaint document on the docket";
-    }
-    for (const ref of refs.slice(0, 2)) {
+    // Always ask the page, even when EXTRACT_CASE already returned complaints:
+    // the reply carries the docket diagnostic, which is the only way to tell
+    // "this case has no documents" from "we didn't recognise its labels".
+    let refs = [], anyDocs = [], docketInfo = null;
+    try {
+      const r = await sendToContent(caseTabId, { type: "COMPLAINT_DOCS" });
+      refs = r.refs || [];
+      anyDocs = r.any || [];
+      docketInfo = r.diag || null;
+    } catch (_) {}
+    if (!refs.length) refs = (info.complaints || []).slice();
+
+    // Nothing labelled like a complaint. Rather than give up, try the docket's
+    // other documents — a lis pendens, mortgage or foreclosure filing prints the
+    // same property address, and the reader is asking for that address anyway.
+    let usingFallbackDocs = false;
+    if (!refs.length && anyDocs.length) { refs = anyDocs; usingFallbackDocs = true; }
+
+    // Always carried, not just when the pool is empty: when we end up reading
+    // the wrong filing (a Civil Cover Sheet instead of the Complaint), this is
+    // the only thing that says whether the docket even offered a Complaint.
+    const docketNote = docketInfo
+      ? ` [docket: ${docketInfo.rows} row(s), ${docketInfo.withDocs} with documents, ${docketInfo.complaintRows} complaint row(s)` +
+        (docketInfo.labels && docketInfo.labels.length ? `; docs: ${JSON.stringify(docketInfo.labels).slice(0, 400)}` : "") + "]"
+      : "";
+
+    if (!refs.length) lastError = "no eSummons and no readable document on the docket" + docketNote;
+
+    // Guessing from the whole docket is worth more attempts than reading the one
+    // filing we actually identified as the complaint.
+    for (const ref of refs.slice(0, usingFallbackDocs ? 3 : 2)) {
       ckCancel();
-      await setStatus(`${label} ${row.caseNumber} — no eSummons; reading the Complaint for the Note page…`, "info");
+      const what = usingFallbackDocs ? `"${(ref.label || "document").slice(0, 40)}"` : "the Complaint";
+      await setStatus(`${label} ${row.caseNumber} — no eSummons; reading ${what} for the property address…`, "info");
       if (!row.docUrl) row.docUrl = ref.action || ref.url;
       let out;
-      try { out = await withTimeout(getDocAddress(caseTabId, ref, who, aiConfig, "complaint"), DOC_READ_TIMEOUT_MS, () => `reading the Complaint timed out [v${BUILD}] (stage: ${DOC_STAGE})`); }
+      try { out = await withTimeout(getDocAddress(caseTabId, ref, who, aiConfig, "complaint"), DOC_READ_TIMEOUT_MS, () => `reading ${what} timed out [v${BUILD}] (stage: ${DOC_STAGE})`); }
       catch (e) { out = { address: "", error: String(e.message || e) }; }
       if (out.address) {
         addresses.push(out.address);
         row.docUrl = out.url || ref.action || ref.url;
-        sourceNote = "from the Complaint (Note page)";
+        sourceNote = usingFallbackDocs ? `from ${what}` : "from the Complaint (Note page)";
         break;
       }
-      lastError = out.error ? `complaint: ${out.error}` : lastError;
+      lastError = out.error ? `${usingFallbackDocs ? what : "complaint"}: ${out.error}${docketNote}` : lastError;
     }
   }
 
   const unique = dedupeAddresses(addresses);
+  // Everything found was a legal description — say so rather than leaving a
+  // blank cell with no explanation.
+  if (addresses.length && !unique.length) {
+    lastError = "the document gave only the parcel's legal description (Lot/Block/Plat), not a street address";
+  }
   let kept = unique, zNotes = "";
   if (self.ZILLOW_CHECK && unique.length) {
     await setStatus(`${label} ${row.caseNumber} — checking ${unique.length} address(es) on Zillow…`, "info");

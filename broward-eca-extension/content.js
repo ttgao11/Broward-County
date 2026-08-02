@@ -8,7 +8,7 @@
 //   { type: 'OPEN_CASE', index } -> clicks the Nth case (navigates)
 //   { type: 'EXTRACT_CASE' }     -> { caseNumber, style, defendants, docs }
 //   { type: 'OPEN_DOC', defendant } -> clicks that defendant's eSummons icon
-//   { type: 'COMPLAINT_DOCS' }   -> { refs } complaint documents (eSummons fallback)
+//   { type: 'COMPLAINT_DOCS' }   -> { refs, any, diag } (eSummons fallback)
 //   { type: 'GO_BACK' }          -> history.back() to the results list
 //   { type: 'DEBUG' } / 'DEBUG_CLICK' / 'CAPTURE_PDF'  -> tuning helpers
 //
@@ -645,23 +645,55 @@ function complaintRowsAny() {
   return Array.from(document.querySelectorAll("tr, [role='row']")).some((r) => complaintScore(r) > 0);
 }
 
-// Every complaint document in the case that carries a usable reference, best
-// candidate first. Each `viewer` token is single-use, so the caller must not
-// replay one it has already spent.
-function allComplaintDocRefs() {
+// Other filings that print the mortgaged property's address: the lis pendens
+// names it, and the mortgage/note exhibits carry it. Second choice after the
+// complaint when the docket labels don't match anything we recognise.
+const PROPERTY_DOC_RE = /lis\s*pendens|mortgage|foreclos|petition|affidavit\s+of\s+amounts|final\s+judgment/i;
+
+// EVERY docket row that carries a usable document reference, ranked: complaint
+// first, then filings that name the property, then docket order. This is both
+// the fallback pool (when no row looks like a complaint) and the diagnostic
+// (when nothing on the docket has a document at all).
+// Each `viewer` token is single-use, so the caller must not replay a spent one.
+function docketDocRefs() {
   const out = [];
   const seen = new Set();
-  // 1.5 keeps out the rows that only mention a complaint (an answer to it, a
-  // motion about it) — those carry no Note.
-  for (const r of complaintRows(1.5)) {
+  const rows = Array.from(document.querySelectorAll("tr, [role='row']"));
+  rows.forEach((r, i) => {
     const ref = docRefInRow(r);
-    if (!ref) continue;
+    if (!ref) return;
     const key = ref.viewer || ref.url;
-    if (seen.has(key)) continue;
+    if (seen.has(key)) return;
     seen.add(key);
-    out.push({ ...ref, label: norm(r.textContent).slice(0, 120) });
-  }
+    const label = norm(r.textContent).slice(0, 120);
+    const cs = complaintScore(r);
+    out.push({ ...ref, label, score: cs, property: PROPERTY_DOC_RE.test(label), order: i });
+  });
+  // Below the complaint threshold the score means nothing — a row that merely
+  // mentions a complaint must not outrank a lis pendens, which names the property.
+  const rank = (x) => (x.score >= 1.5 ? x.score : 0);
+  out.sort((a, b) =>
+    (rank(b) - rank(a)) || (Number(b.property) - Number(a.property)) || (a.order - b.order));
   return out;
+}
+
+// Just the ones that really look like the complaint. 1.5 keeps out rows that
+// only mention a complaint (an answer to it, a motion about it) — no Note there.
+function allComplaintDocRefs() {
+  return docketDocRefs().filter((r) => r.score >= 1.5);
+}
+
+// What the docket actually offered, for when nothing matched — this is the
+// difference between "the case has no documents" and "we didn't recognise them".
+function docketDiag() {
+  const all = docketDocRefs();
+  return {
+    rows: document.querySelectorAll("tr, [role='row']").length,
+    withDocs: all.length,
+    complaintRows: complaintRows(1.5).length,
+    esummonsRows: esummonsRowsAny() ? Array.from(document.querySelectorAll("tr, [role='row']")).filter(isSummonsRow).length : 0,
+    labels: all.slice(0, 8).map((r) => r.label),
+  };
 }
 
 // The clickable icon (for the debug "Capture document open" helper only).
@@ -860,7 +892,17 @@ function wholeDocRank(u) {
   return /allpages|all_pages|all=|download|entire|full|multipage/i.test(u) ? 1 : 0;
 }
 
-const MAX_VIEWER_PAGES = 30; // a complaint with its exhibits; stops early anyway
+// A foreclosure complaint with its exhibits (note, mortgage, assignments) runs
+// well past 30 pages, and the walk stops on its own at the end of the document —
+// so this only bites when a filing is genuinely longer. Hitting it is reported,
+// because a silent truncation looks exactly like "the Note isn't in here".
+const MAX_VIEWER_PAGES = 60;
+// Page count alone is a bad budget: 60 scanned pages can be 100MB, and every one
+// of them is held as base64 here, passed through a runtime message, held again by
+// the reader and parsed by pdf.js. Cap the total instead — a text complaint runs
+// ~80kB a page, so this still reaches page 60, while a heavy scan stops early
+// with the pages it did get rather than taking the extension down.
+const MAX_VIEWER_BYTES = 12 * 1024 * 1024;
 
 async function downloadViewerDoc(timeout, maxPages) {
   const diag = { tried: [] };
@@ -913,10 +955,17 @@ async function downloadViewerDoc(timeout, maxPages) {
   // deadline — so a one-page document costs exactly one extra request.
   if (docs.length && docUrl) {
     const cap = maxPages || MAX_VIEWER_PAGES;
+    // Stop when a fetch comes back as page 1 again — that means the parameter is
+    // being ignored. Two identical pages MID-document (blank separators in a
+    // scan) are genuine and must not truncate a 30-page walk.
+    const firstKey = pageKey(docs[0].b64);
+    let bytes = docs.reduce((n, d) => n + d.b64.length, 0);
     for (const v of pageUrlVariants(docUrl)) {
       const before = docs.length;
-      for (let n = v.current + 1; n < v.current + cap; n++) {
+      let n = v.current + 1;
+      for (; n < v.current + cap; n++) {
         if (Date.now() > deadline) { diag.pageWalkStop = "deadline"; break; }
+        if (bytes > MAX_VIEWER_BYTES) { diag.pageWalkStop = `size cap at ${docs.length} page(s) (${Math.round(bytes / 1048576)}MB)`; break; }
         let r, buf;
         try {
           r = await fetch(v.make(n), { credentials: "include" });
@@ -926,8 +975,12 @@ async function downloadViewerDoc(timeout, maxPages) {
         const ct = (r.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
         const sm = sniffMime(buf);
         if (!(sm || /^application\/pdf$|^image\//.test(ct)) || buf.byteLength <= 1500) { diag.pageWalkStop = "not a document page"; break; }
-        if (!take(buf, ct, sm)) { diag.pageWalkStop = "repeated page " + n; break; }
+        const b64 = abToB64(buf);
+        if (pageKey(b64) === firstKey) { diag.pageWalkStop = "page " + n + " repeated page 1 (parameter ignored)"; break; }
+        docs.push({ b64, mime: sm || ct });
+        bytes += b64.length;
       }
+      if (n >= v.current + cap) diag.pageWalkStop = `hit the ${cap}-page cap — the document may be longer`;
       if (docs.length > before) { diag.pageWalk = `+${docs.length - before} page(s)`; break; }
     }
   }
@@ -1136,7 +1189,7 @@ function debugDump() {
     caseStyleOnPage: caseStyleOnPage(),
     defendants: extractDefendants(),
     esummonsFound: esummonsRowsAny(),
-    complaintDocs: allComplaintDocRefs().map((r) => r.label),
+    docket: docketDiag(),
     totalLinks: document.querySelectorAll("a").length,
     partyRows,
     esummonsElements: esummons,
@@ -1190,7 +1243,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       else if (msg.type === "OPEN_CASE") sendResponse({ ok: true, ...openCaseByIndex(msg.index) });
       else if (msg.type === "EXTRACT_CASE") sendResponse({ ok: true, ...(await extractCase()) });
       else if (msg.type === "OPEN_DOC") sendResponse({ ok: true, ...getDocForm(msg.defendant), parties: esummonsDiag() });
-      else if (msg.type === "COMPLAINT_DOCS") sendResponse({ ok: true, refs: allComplaintDocRefs().slice(0, 3) });
+      else if (msg.type === "COMPLAINT_DOCS") {
+        // This can be asked long after EXTRACT_CASE ran, and Event(s) &
+        // Document(s) is collapsed by default — reveal it and let it render.
+        revealSection(SEL.eventsLabels);
+        await waitFor(() => {
+          if (docketDocRefs().length) return true;
+          revealSection(SEL.eventsLabels);
+          return null;
+        }, { label: "docket documents", timeout: 6000 }).catch(() => null);
+        sendResponse({ ok: true, refs: allComplaintDocRefs().slice(0, 3), any: docketDocRefs().slice(0, 4), diag: docketDiag() });
+      }
       else if (msg.type === "FETCH_DOC") sendResponse({ ok: true, ...(await fetchDoc(msg.url)) });
       else if (msg.type === "FETCH_DOC_POST") sendResponse({ ok: true, ...(await fetchDocPost(msg.action, msg.viewer)) });
       else if (msg.type === "SUBMIT_VIEWER") sendResponse({ ok: true, ...submitViewer(msg.action, msg.viewer) });

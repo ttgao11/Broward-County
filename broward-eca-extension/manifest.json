@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Broward Clerk ECA Case Scraper",
-  "version": "1.1.1",
+  "version": "1.2.1",
   "description": "Opens its own page, runs a Broward County Clerk (ECA) Business Name case search, reads each case's defendants and their eSummons document for the defendant's address, and shows the results in a copy-paste-ready table for your spreadsheet. No Google sign-in required.",
   "permissions": ["storage", "tabs", "scripting", "offscreen", "debugger"],
   "host_permissions": [

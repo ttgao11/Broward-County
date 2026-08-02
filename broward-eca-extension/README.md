@@ -56,6 +56,13 @@ From / Date To); the same three values go in the extension's Search box.
    (*"commonly known as …"*, *"the real property located at …"*). Rows filled
    this way are marked *"from the Complaint (Note page)"* in the address note.
 
+   If the docket has **no row that looks like a complaint**, it tries the
+   docket's other documents instead — a **Lis Pendens**, mortgage or foreclosure
+   filing names the same property — ranked complaint → property-naming filing →
+   docket order. When nothing on the docket carries a document at all, the error
+   says so with the row counts and the document labels it did see, so a case
+   with unrecognised labels can be told apart from one with no documents.
+
    **Note on paging:** the ECA viewer (`PDF.aspx`) serves **one page per
    request** — it is a toolbar with First/Next around a single-page embed — so
    the extension walks the pages itself (up to 30) and stitches them into one

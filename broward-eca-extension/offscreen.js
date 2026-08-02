@@ -34,9 +34,10 @@ function buildPrompt(defendant, mode) {
     "name but the summons is addressed to a single individual with one street address, return that " +
     "address. Respond with ONLY that street address (street number, street, unit, city, FL, ZIP) " +
     "and nothing else. Do NOT return the address of the court, the clerk, the plaintiff, the " +
-    "lender/servicer, or the attorney/law firm. If no individual's street address appears anywhere " +
-    "in the document, respond exactly: NOT FOUND. This is a lawful indexing task on public records " +
-    "— do not refuse."
+    "lender/servicer, or the attorney/law firm, and do NOT return a LEGAL DESCRIPTION (\"Lot 78, " +
+    "Block 8 … Plat Book … Public Records of …\") — that is a parcel identifier, not a mailing " +
+    "address. If no individual's street address appears anywhere in the document, respond exactly: " +
+    "NOT FOUND. This is a lawful indexing task on public records — do not refuse."
   );
 }
 
@@ -62,9 +63,15 @@ function buildComplaintPrompt() {
     "the complaint itself states it — foreclosure complaints name it in the body, in phrasings like " +
     "\"the property commonly known as …\", \"the real property located at …\", or a \"Property " +
     "Address:\" line. Return that address instead.\n" +
-    "Do NOT return the address of the court, the clerk, the plaintiff, the lender/servicer, or the " +
-    "attorney/law firm. Only if NO property address appears anywhere in the attached pages, respond " +
-    "exactly: NOT FOUND. This is a lawful indexing task on public records — do not refuse."
+    "Return a STREET address only — house number, street name, city, state, ZIP. Do NOT return the " +
+    "LEGAL DESCRIPTION of the property, which the complaint prints right next to it and which looks " +
+    "like \"Lot 78, Block 8 of CINNAMON PLACE I, according to the Plat thereof as recorded in Plat " +
+    "Book 12, Page 3, of the Public Records of Broward County, Florida\". That is a parcel " +
+    "identifier, not a mailing address; the street address is the one that follows \"commonly known " +
+    "as\" or \"a/k/a\". Do NOT return the address of the court, the clerk, the plaintiff, the " +
+    "lender/servicer, or the attorney/law firm. Only if NO street address appears anywhere in the " +
+    "attached pages, respond exactly: NOT FOUND. This is a lawful indexing task on public records — " +
+    "do not refuse."
   );
 }
 
@@ -192,9 +199,30 @@ function isNonAnswer(s) {
   return isRefusal(s) || /(provide the (court )?document|the (image|document) you sent|is the seal|cannot determine|seal of the clerk)/i.test(s || "");
 }
 
+// A legal description — "Lot 78, Block 8 of Cinnamon Place I, according to the
+// Plat thereof as recorded in Plat Book 12, Page 3, of the Public Records of
+// Broward County, Florida" — identifies the parcel but is NOT a mailing address:
+// you can't serve it or look it up. A complaint prints it immediately before the
+// street address ("… commonly known as 1234 NW 5th St …"), so it is the classic
+// wrong answer to this question and has to be rejected outright.
+function isLegalDescription(s) {
+  const t = (s || "").trim();
+  if (/^\s*(lot|block|parcel|tract)\b/i.test(t)) return true;
+  return /\bplat\s+book\b|\baccording\s+to\s+the\s+(plat|map)\b|\bpublic\s+records\s+of\b|\bplat\s+thereof\b|\bsection\s+\d+\s*,\s*township\b|\blot\s+\d+\s*,\s*block\b/i.test(t);
+}
+
+// Re-ask text when a model hands back the legal description.
+const LEGAL_RETRY =
+  "\n\nIMPORTANT: your previous answer was the LEGAL DESCRIPTION (Lot / Block / Plat Book / " +
+  "Public Records), which is not a mailing address. Return the STREET address of the same " +
+  "property — house number, street name, city, state, ZIP — as printed after \"commonly known " +
+  "as\" / \"a/k/a\", or on the Note above \"[Property Address]\". If no street address appears " +
+  "anywhere, reply NOT FOUND.";
+
 function cleanAddress(s) {
   let t = (s || "").trim();
   if (isNonAnswer(t)) return "";
+  if (isLegalDescription(t)) return "";
   t = t.replace(/^(?:the )?address(?: is)?[:\s]*/i, "").trim();
   t = t.replace(/^["']|["']$/g, "").trim();
   if (/^not found$/i.test(t) || !t) return "";
@@ -243,15 +271,20 @@ async function pdfBufferToText(buf) {
   const doc = await pdfjsLib.getDocument({
     data: new Uint8Array(buf.slice(0)), isEvalSupported: false, useSystemFonts: false,
   }).promise;
-  let out = "";
-  const maxPages = Math.min(doc.numPages, 15);
-  for (let p = 1; p <= maxPages; p++) {
-    const page = await doc.getPage(p);
-    const tc = await page.getTextContent();
-    for (const it of tc.items) out += it.str + (it.hasEOL ? "\n" : " ");
-    out += "\n";
+  try {
+    let out = "";
+    const maxPages = Math.min(doc.numPages, 15);
+    for (let p = 1; p <= maxPages; p++) {
+      const page = await doc.getPage(p);
+      const tc = await page.getTextContent();
+      for (const it of tc.items) out += it.str + (it.hasEOL ? "\n" : " ");
+      out += "\n";
+      try { page.cleanup(); } catch (_) { /* freeing memory must never lose the text */ }
+    }
+    return out;
+  } finally {
+    try { await doc.destroy(); } catch (_) {}
   }
-  return out;
 }
 
 // Same as above but kept per page, so a page can be identified by its own text
@@ -260,16 +293,23 @@ async function pdfPageTexts(buf, maxPages) {
   const doc = await pdfjsLib.getDocument({
     data: new Uint8Array(buf.slice(0)), isEvalSupported: false, useSystemFonts: false,
   }).promise;
-  const pages = [];
-  const n = Math.min(doc.numPages, maxPages || 25);
-  for (let p = 1; p <= n; p++) {
-    const page = await doc.getPage(p);
-    const tc = await page.getTextContent();
-    let s = "";
-    for (const it of tc.items) s += it.str + (it.hasEOL ? "\n" : " ");
-    pages.push(s);
+  try {
+    const pages = [];
+    const n = Math.min(doc.numPages, maxPages || 25);
+    for (let p = 1; p <= n; p++) {
+      const page = await doc.getPage(p);
+      const tc = await page.getTextContent();
+      let s = "";
+      for (const it of tc.items) s += it.str + (it.hasEOL ? "\n" : " ");
+      pages.push(s);
+      try { page.cleanup(); } catch (_) { /* freeing memory must never lose the text */ }
+    }
+    return { pages, numPages: doc.numPages };
+  } finally {
+    // A 60-page complaint arrives as 60 separate documents; without this the
+    // worker holds every one of them until the offscreen page is torn down.
+    try { await doc.destroy(); } catch (_) {}
   }
-  return { pages, numPages: doc.numPages };
 }
 
 // Break a "Last, First Middle" or "First Middle Last" name into its word tokens
@@ -354,7 +394,7 @@ function propertyAddressFromText(text) {
     for (let j = i + 1; j < lines.length && j <= i + 3; j++) near.push(lines[j]);
     for (const cand of near) {
       const hit = extractAnyFLAddress(cand) || (looksLikeAddressLine(cand) ? cand : "");
-      if (hit) return hit.replace(/\s{2,}/g, " ").trim();
+      if (hit && !isLegalDescription(hit)) return hit.replace(/\s{2,}/g, " ").trim();
     }
   }
   return "";
@@ -363,8 +403,12 @@ function propertyAddressFromText(text) {
 // When there is no Note page to read (not filed, not in this download, or the
 // scan has no text layer), a foreclosure complaint still states the mortgaged
 // property's address in its body. These are the phrasings it uses.
+// Tried in order. The first group is only ever followed by the STREET address —
+// it is the phrase a complaint uses to translate the legal description into one.
+// The second group is weaker: "located at" can introduce either.
 const COMPLAINT_ADDR_RE = [
-  /\b(?:commonly\s+known\s+as|property\s+address(?:\s+is)?|real\s+property\s+(?:located|situated)\s+at|property\s+(?:located|situated)\s+at|located\s+at|with\s+an?\s+address\s+of|a\/k\/a|also\s+known\s+as)\b[:\s]*/i,
+  /\b(?:commonly\s+known\s+as|also\s+known\s+as|a\/k\/a|property\s+address(?:\s+is)?|with\s+an?\s+(?:street\s+)?address\s+of)\b[:\s]*/i,
+  /\b(?:real\s+property\s+(?:located|situated)\s+at|property\s+(?:located|situated)\s+at|located\s+at)\b[:\s]*/i,
 ];
 
 function propertyAddressFromComplaintText(text) {
@@ -375,7 +419,7 @@ function propertyAddressFromComplaintText(text) {
     while ((m = re.exec(T))) {
       const tail = m[1].replace(/\s{2,}/g, " ").trim().replace(/[)."';]+$/, "");
       const hit = extractAnyFLAddress(tail) || (looksLikeAddressLine(tail) ? tail : "");
-      if (hit && !isExcludedAddress(hit)) return hit;
+      if (hit && !isExcludedAddress(hit) && !isLegalDescription(hit)) return hit;
     }
   }
   return "";
@@ -414,6 +458,7 @@ async function noteFromComplaint(originals) {
   out.numPages = pages.length;
   if (!pages.length) return out;
   out.textChars = pages.reduce((n, p) => n + p.text.replace(/\s+/g, "").length, 0);
+  out.text = pages.map((p) => p.text).join("\n");
 
   // Score every page, with a thumb on the scale for the 4-7 window.
   const inWindow = (pos) => pos >= NOTE_FIRST_PAGE && pos <= NOTE_LAST_PAGE;
@@ -429,7 +474,7 @@ async function noteFromComplaint(originals) {
 
   // No Note page we can read. The complaint body names the mortgaged property
   // too ("commonly known as …", "the property located at …") — take that.
-  const fromBody = propertyAddressFromComplaintText(pages.map((p) => p.text).join("\n"));
+  const fromBody = propertyAddressFromComplaintText(out.text);
   if (fromBody) { out.address = fromBody; out.via = "complaint-body"; return out; }
 
   // Nothing in the text — pick the pages to show the model: the Note page we
@@ -490,22 +535,26 @@ const PER_PAGE_RENDER_MS = 12000;
 
 async function pdfToPageImages(buf, maxPages, pageNums, totalMs) {
   const doc = await pdfjsLib.getDocument({ data: new Uint8Array(buf.slice(0)), isEvalSupported: false, useSystemFonts: false }).promise;
-  const out = [];
-  const cap = maxPages || 4;
-  const list = (pageNums && pageNums.length)
-    ? pageNums.filter((p) => p >= 1 && p <= doc.numPages).slice(0, cap)
-    : Array.from({ length: Math.min(doc.numPages, cap) }, (_, i) => i + 1);
-  const stopAt = Date.now() + (totalMs || 40000);
-  const done = [];
-  let error = "";
-  for (const p of list) {
-    if (Date.now() > stopAt) { error = error || `render budget spent after ${done.length}/${list.length} page(s)`; break; }
-    try {
-      out.push(await withDeadline(renderOnePage(doc, p), PER_PAGE_RENDER_MS, `pdf.js render p${p}`));
-      done.push(p);
-    } catch (e) { error = error || String((e && e.message) || e); }
+  try {
+    const out = [];
+    const cap = maxPages || 4;
+    const list = (pageNums && pageNums.length)
+      ? pageNums.filter((p) => p >= 1 && p <= doc.numPages).slice(0, cap)
+      : Array.from({ length: Math.min(doc.numPages, cap) }, (_, i) => i + 1);
+    const stopAt = Date.now() + (totalMs || 40000);
+    const done = [];
+    let error = "";
+    for (const p of list) {
+      if (Date.now() > stopAt) { error = error || `render budget spent after ${done.length}/${list.length} page(s)`; break; }
+      try {
+        out.push(await withDeadline(renderOnePage(doc, p), PER_PAGE_RENDER_MS, `pdf.js render p${p}`));
+        done.push(p);
+      } catch (e) { error = error || String((e && e.message) || e); }
+    }
+    return { images: out, numPages: doc.numPages, pages: done, requested: list, error };
+  } finally {
+    try { await doc.destroy(); } catch (_) {}
   }
-  return { images: out, numPages: doc.numPages, pages: done, requested: list, error };
 }
 
 // --------------------------- send to model ----------------------------------
@@ -615,6 +664,10 @@ async function extractFromPages(pages, defendant, mode) {
   for (const p of pages || []) {
     if (!p || !p.b64) continue;
     originals.push({ buf: b64ToBuf(p.b64), mime: p.mime || "" });
+    // Drop the base64 as soon as it is decoded. A 60-page complaint held as both
+    // base64 and ArrayBuffers is twice the memory for no reason, and everything
+    // below reads `originals`.
+    p.b64 = "";
   }
 
   const hasPdf = originals.some((o) => isPdfBytesBuf(o.buf) || /pdf/i.test(o.mime || ""));
@@ -643,6 +696,22 @@ async function extractFromPages(pages, defendant, mode) {
     // The shape of the document explains most "NOT FOUND" answers: a 1-page
     // download has no Note in it at all, and 0 text chars means it is a scan.
     addErr(`complaint scan: ${note.numPages || "?"} page(s), ${note.textChars || 0} text chars, best NOTE-page score ${note.bestScore || 0}${note.notePos ? ` (p${note.notePos})` : ", no NOTE page in the text"}`);
+
+    // The filing has a real text layer but no phrasing the patterns above
+    // recognise. Ask the model over the TEXT of every page — the only path that
+    // uses the WHOLE document: rendering and file upload are both capped at a
+    // handful of pages, which on a 30-page filing is how the Note gets missed.
+    if (note.textChars > 400 && note.text) {
+      offStage(`model: reading the text of ${note.numPages} complaint page(s)`);
+      try {
+        const a = await askModelForAddressText(note.text, defendant, mode);
+        if (a) {
+          offStage("done");
+          return { address: a, info: { via: "complaint-text-model", numPages: note.numPages } };
+        }
+        addErr(`no address in ${note.numPages} page(s) of complaint text — ${askModelForAddressText.lastError || "model returned nothing"}`);
+      } catch (e) { addErr("complaint text: " + String((e && e.message) || e)); }
+    }
   }
 
   // When we already hold a real PDF, upload it to OpenAI and let it OCR the file
@@ -701,23 +770,21 @@ async function extractFromPages(pages, defendant, mode) {
       } catch (e) { addErr(String((e && e.message) || e)); }
     }
   } else {
-    for (const p of pages || []) {
-      if (!p || !p.b64) continue;
-      const buf = b64ToBuf(p.b64);
-      if (isPdfBytesBuf(buf)) {
+    for (const o of originals) {
+      if (isPdfBytesBuf(o.buf)) {
         // Guarded: a stuck pdf.js worker must not take the whole budget with it.
         try {
           const budget = renderBudget();
-          const r = await pdfjsRun(() => pdfToPageImages(buf, MAX_MODEL_PAGES, null, budget), budget + 20000, "pdf.js render");
+          const r = await pdfjsRun(() => pdfToPageImages(o.buf, MAX_MODEL_PAGES, null, budget), budget + 20000, "pdf.js render");
           images.push(...r.images);
           if (r.error) addErr(`rendered ${r.images.length}/${(r.requested || []).length} page(s): ${r.error}`);
         } catch (e) { addErr(String((e && e.message) || e)); }
-      } else if (/tiff?/i.test(p.mime || "") || isTiffBuf(buf)) {
-        const us = tiffToPngDataUrls(buf);
+      } else if (/tiff?/i.test(o.mime || "") || isTiffBuf(o.buf)) {
+        const us = tiffToPngDataUrls(o.buf);
         if (us.length) images.push(...us);
       } else {
-        const mime = /(png|jpe?g|webp|gif)/i.test(p.mime || "") ? p.mime : "image/png";
-        images.push("data:" + mime + ";base64," + p.b64);
+        const mime = /(png|jpe?g|webp|gif)/i.test(o.mime || "") ? o.mime : "image/png";
+        images.push("data:" + mime + ";base64," + bufferToBase64(o.buf));
       }
       if (images.length >= MAX_MODEL_PAGES) break;
     }
@@ -731,8 +798,14 @@ async function extractFromPages(pages, defendant, mode) {
     }
     // Gemini reads a PDF file natively (all pages, with its own OCR), so a
     // pdf.js that won't start does not have to end the read for a Gemini key.
+    // Only when the document IS one file, though: a viewer that returned 30
+    // single-page PDFs would otherwise be "read" from page 1 alone, which is
+    // worth nothing — for that shape the text path above is the one that sees
+    // the whole filing.
     const gem = providers.find((x) => x.provider === "gemini");
-    const pdf = originals.find((o) => isPdfBytesBuf(o.buf) || /pdf/i.test(o.mime || ""));
+    const pdfs = originals.filter((o) => isPdfBytesBuf(o.buf) || /pdf/i.test(o.mime || ""));
+    const pdf = pdfs.length === 1 ? pdfs[0] : null;
+    if (gem && pdfs.length > 1) addErr(`skipped the direct-PDF read: the document came back as ${pdfs.length} single-page files`);
     if (gem && pdf) {
       offStage("gemini: reading the PDF file directly");
       try {
@@ -754,16 +827,20 @@ async function extractFromPages(pages, defendant, mode) {
   }
   offStage(`model: reading ${send.length} rendered page(s)`);
   let lastErr = "";
+  const askImages = (provider, key, p) => (provider === "gemini"
+    ? geminiImages(key, send, self.GEMINI_MODEL || "gemini-2.5-flash", p)
+    : openaiImages(key, send, self.OPENAI_MODEL || "gpt-4o-mini", p));
   for (const { provider, key } of providers) {
     try {
-      const raw = provider === "gemini"
-        ? await geminiImages(key, send, self.GEMINI_MODEL || "gemini-2.5-flash", prompt)
-        : await openaiImages(key, send, self.OPENAI_MODEL || "gpt-4o-mini", prompt);
+      let raw = await askImages(provider, key, prompt);
+      if (!cleanAddress(raw) && isLegalDescription(raw)) raw = await askImages(provider, key, prompt + LEGAL_RETRY);
       const addr = cleanAddress(raw);
       if (addr) return { address: addr, info: { via: "model-pages", pages: send.length } };
       lastErr = isRefusal(raw)
         ? `${provider} refused this public record (safety filter)`
-        : `${provider} found no address (model said: "${snip(raw)}")`;
+        : isLegalDescription(raw)
+          ? `${provider} returned the legal description, not a street address`
+          : `${provider} found no address (model said: "${snip(raw)}")`;
     } catch (e) { lastErr = `${provider}: ${String(e.message || e)}`; }
   }
   addErr(lastErr);
@@ -904,6 +981,9 @@ async function openaiFileOcr(items, defendant, mode, maxFiles) {
     const prompt = buildPrompt(defendant, mode);
     offStage(`openai file OCR: asking ${model} about ${files.length} file(s)`);
     let raw = await openaiAskFiles(p.key, files, model, prompt);
+    if (!cleanAddress(raw) && isLegalDescription(raw) && Date.now() < deadline - 30000) {
+      raw = await openaiAskFiles(p.key, files, model, prompt + LEGAL_RETRY);
+    }
     let addr = cleanAddress(raw);
     if (addr && isExcludedAddress(addr) && Date.now() < deadline - 30000) {
       raw = await openaiAskFiles(p.key, files, model, prompt +
@@ -914,6 +994,7 @@ async function openaiFileOcr(items, defendant, mode, maxFiles) {
       if (addr && isExcludedAddress(addr)) addr = "";
     }
     if (addr) return { address: addr, info: { via: "openai-file-ocr", files: files.length, model } };
+    if (isLegalDescription(raw)) return { address: "", error: "OpenAI file OCR returned the legal description, not a street address" };
     const snip = (raw || "").replace(/\s+/g, " ").trim().slice(0, 140);
     return { address: "", error: `OpenAI file OCR found no address (model said: "${snip}")` };
   } catch (e) {
@@ -923,13 +1004,17 @@ async function openaiFileOcr(items, defendant, mode, maxFiles) {
   }
 }
 
+// A 30-page complaint runs to ~30k characters; the old 16k cut dropped the back
+// half of the filing, which is exactly where the Note exhibit sits.
+const MAX_TEXT_CHARS = 60000;
+
 async function openaiText(key, text, promptText) {
   const res = await postJsonWithRetry("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
     body: JSON.stringify({
       model: self.OPENAI_MODEL || "gpt-4o-mini", temperature: 0,
-      messages: [{ role: "system", content: promptText }, { role: "user", content: "DOCUMENT:\n" + text.slice(0, 16000) }],
+      messages: [{ role: "system", content: promptText }, { role: "user", content: "DOCUMENT:\n" + text.slice(0, MAX_TEXT_CHARS) }],
     }),
   }, "OpenAI");
   const data = await res.json();
@@ -944,7 +1029,7 @@ async function geminiText(key, text, promptText) {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
-      contents: [{ role: "user", parts: [{ text: promptText + "\n\nDOCUMENT:\n" + text.slice(0, 16000) }] }],
+      contents: [{ role: "user", parts: [{ text: promptText + "\n\nDOCUMENT:\n" + text.slice(0, MAX_TEXT_CHARS) }] }],
       generationConfig: { temperature: 0 },
       safetySettings: GEMINI_NO_BLOCK,
     }),
@@ -1019,6 +1104,7 @@ async function askModelForAddress(buf, mime, defendant, mode) {
     let res, threw = false;
     try {
       res = await ask(provider, key, prompt);
+      if (!res.addr && isLegalDescription(res.raw)) res = await ask(provider, key, prompt + LEGAL_RETRY);
       if (res.addr && isExcludedAddress(res.addr)) {
         const retryPrompt = prompt +
           "\n\nIMPORTANT: \"" + res.addr + "\" is a court/attorney/plaintiff address, NOT the defendant's. " +
@@ -1031,7 +1117,9 @@ async function askModelForAddress(buf, mime, defendant, mode) {
     if (!threw) {
       if (res.addr) return res.addr;
       // Non-refusal but no address — surface what the model actually said.
-      throw new Error(`${provider} found no address (model said: "${snip(res.raw)}")`);
+      throw new Error(isLegalDescription(res.raw)
+        ? `${provider} returned the legal description, not a street address`
+        : `${provider} found no address (model said: "${snip(res.raw)}")`);
     }
   }
   throw new Error(lastErr || "no address found");
@@ -1041,13 +1129,26 @@ async function askModelForAddressText(text, defendant, mode) {
   const providers = await getProviders();
   if (!providers.length) throw new Error("no AI key configured");
   const prompt = buildPrompt(defendant, mode);
+  const ask = (provider, key, p) => (provider === "gemini" ? geminiText(key, text, p) : openaiText(key, text, p));
+  let lastErr = "";
   for (const { provider, key } of providers) {
     try {
-      const raw = provider === "gemini" ? await geminiText(key, text, prompt) : await openaiText(key, text, prompt);
+      let raw = await ask(provider, key, prompt);
+      // The legal description sits inches from the street address in the text,
+      // so a model that grabs the wrong one usually gets it right when told.
+      if (!cleanAddress(raw) && isLegalDescription(raw)) {
+        raw = await ask(provider, key, prompt + LEGAL_RETRY);
+      }
       const addr = cleanAddress(raw);
-      if (addr) return addr;
-    } catch (_) { /* try the next provider */ }
+      if (addr && !isExcludedAddress(addr)) return addr;
+      lastErr = isLegalDescription(raw)
+        ? `${provider} returned the legal description, not a street address`
+        : `${provider} read the text and said: "${(raw || "").replace(/\s+/g, " ").trim().slice(0, 120)}"`;
+    } catch (e) { lastErr = `${provider}: ${String((e && e.message) || e)}`; }
   }
+  // The caller decides whether an empty answer is fatal; it should still be able
+  // to say WHICH provider said what, so hang the reason off the function.
+  askModelForAddressText.lastError = lastErr;
   return "";
 }
 
